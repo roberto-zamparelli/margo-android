@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Port of margo-desktop/assets/margo.svg (serif M, comment box, leader arrow). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="256" android:viewportHeight="256">
+    <group android:pivotX="129" android:pivotY="121"
+        android:scaleX="0.72" android:scaleY="0.72"
+        android:translateX="-1" android:translateY="7">
+        <path android:fillColor="#1E1A16"
+            android:pathData="M26,52 L84,52 L134,174 L180,52 L232,52 L232,60 L214,60 L214,204 L232,204 L232,212 L160,212 L160,204 L180,204 L180,80 L136,212 L128,212 L56,84 L56,204 L74,204 L74,212 L26,212 L26,204 L46,204 L46,60 L26,60 Z" />
+        <path android:fillColor="#FFFDF6" android:strokeColor="#C62828" android:strokeWidth="4"
+            android:pathData="M110,30 H156 A6,6 0 0 1 162,36 V74 A6,6 0 0 1 156,80 H110 A6,6 0 0 1 104,74 V36 A6,6 0 0 1 110,30 Z" />
+        <path android:strokeColor="#C62828" android:strokeWidth="5" android:strokeLineCap="round"
+            android:pathData="M114,45 H152 M114,56 H146 M114,67 H150" />
+        <path android:strokeColor="#C62828" android:strokeWidth="4" android:strokeLineJoin="round"
+            android:strokeLineCap="round"
+            android:pathData="M134,80 V112 H116 M125,104 L114,112 L125,120" />
+    </group>
+</vector>
