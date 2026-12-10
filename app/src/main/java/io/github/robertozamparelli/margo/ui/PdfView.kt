@@ -14,7 +14,9 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.OverScroller
+import io.github.robertozamparelli.margo.pdf.PageText
 import io.github.robertozamparelli.margo.pdf.PdfDocument
+import io.github.robertozamparelli.margo.pdf.Style
 import io.github.robertozamparelli.margo.pdf.PreviewKey
 import io.github.robertozamparelli.margo.pdf.TileKey
 import io.github.robertozamparelli.margo.pdf.TileRenderer
@@ -36,6 +38,10 @@ class PdfView(context: Context) : View(context) {
         fun onPageChanged(page: Int)
         fun onHistoryChanged(canBack: Boolean, canForward: Boolean)
         fun onExternalLink(uri: String)
+        /** A message for the status line (null clears it). */
+        fun onStatus(msg: String?)
+        /** The document was changed (or a change undone). */
+        fun onEdited()
     }
 
     var listener: Listener? = null
@@ -84,8 +90,9 @@ class PdfView(context: Context) : View(context) {
         doc = d
         history.clear(); future.clear()
         contentBoxes.clear()
-        strokes.clear()
+        ghosts.clear()
         stroke = null
+        mark = null
         fitMode = null
         notifyHistory()
         currentPage = -1
@@ -210,7 +217,8 @@ class PdfView(context: Context) : View(context) {
      */
     private fun contentBox(i: Int): RectF? {
         if (contentBoxes.containsKey(i)) return contentBoxes[i]
-        val pv = renderer?.preview(i) ?: return null // not rendered yet: try again later
+        val rend = renderer ?: return null
+        val pv = rend.preview(PreviewKey(i, rend.version(i))) ?: return null // not rendered yet
         val w = pv.width; val h = pv.height
         val px = IntArray(w * h)
         pv.getPixels(px, 0, w, 0, 0, w, h)
@@ -288,17 +296,32 @@ class PdfView(context: Context) : View(context) {
         val wanted = LinkedHashSet<Any>()
         val missing = ArrayList<Any>()
 
+        visiblePages.clear()
+        incomplete.clear()
         var i = pageAt(offY / scale)
         while (i < d.pageCount && pageTop[i] * scale - offY < height) {
             pageRect(i, r)
+            visiblePages.add(i)
             canvas.drawRect(r, whitePaint)
-            wanted.add(PreviewKey(i))
-            val pv = rend.preview(i)
-            if (pv != null) canvas.drawBitmap(pv, null, r, smooth) else missing.add(PreviewKey(i))
+            val ver = rend.version(i)
+            val pk = PreviewKey(i, ver)
+            wanted.add(pk)
+            var pv = rend.preview(pk)
+            val previewReady = pv != null
+            if (pv == null) {
+                missing.add(pk)
+                // while the changed page renders, show its previous look
+                val old = rend.previousVersion(i)
+                if (old >= 0) pv = rend.preview(PreviewKey(i, old))
+            }
+            if (pv != null) canvas.drawBitmap(pv, null, r, smooth)
             if (r.width() > TileRenderer.PREVIEW_WIDTH * 1.05f) {
-                if (prevLevel != 0 && prevLevel != level) drawTiles(canvas, i, prevLevel, null, null)
-                if (scaling) drawTiles(canvas, i, level, null, null)
-                else drawTiles(canvas, i, level, wanted, missing)
+                if (prevLevel != 0 && prevLevel != level) drawTiles(canvas, i, prevLevel, ver, null, null)
+                val ready = if (scaling) drawTiles(canvas, i, level, ver, null, null)
+                else drawTiles(canvas, i, level, ver, wanted, missing)
+                if (!ready) incomplete.add(i)
+            } else if (!previewReady) {
+                incomplete.add(i)
             }
             canvas.drawRect(r, borderPaint)
             i++
@@ -306,8 +329,9 @@ class PdfView(context: Context) : View(context) {
         // Prefetch the previews of the next and previous page, so scrolling finds them ready.
         val first = pageAt(offY / scale)
         for (p in intArrayOf(i, first - 1)) {
-            if (p in 0 until d.pageCount && rend.preview(p) == null) {
-                wanted.add(PreviewKey(p)); missing.add(0, PreviewKey(p))
+            val pk = if (p in 0 until d.pageCount) PreviewKey(p, rend.version(p)) else continue
+            if (rend.preview(pk) == null) {
+                wanted.add(pk); missing.add(0, pk)
             }
         }
         drawOverlays(canvas)
@@ -321,9 +345,17 @@ class PdfView(context: Context) : View(context) {
         }
     }
 
-    /** Draw the cached tiles of page [i] at [lv]; collect the missing ones if asked to. */
-    private fun drawTiles(canvas: Canvas, i: Int, lv: Int, wanted: MutableSet<Any>?, missing: MutableList<Any>?) {
+    private val visiblePages = HashSet<Int>()
+
+    /**
+     * Draw the cached tiles of page [i] at [lv] and version [ver] (falling back to the
+     * previous version's tiles); collect the missing ones if asked to.
+     * Returns true if every visible tile of this version was there.
+     */
+    private fun drawTiles(canvas: Canvas, i: Int, lv: Int, ver: Int, wanted: MutableSet<Any>?, missing: MutableList<Any>?): Boolean {
         val rend = renderer!!
+        val oldVer = rend.previousVersion(i)
+        var all = true
         val ls = lv / 1024f
         val b = doc!!.pageBounds[i]
         val pw = ceil(b.width() * ls).toInt()
@@ -333,19 +365,21 @@ class PdfView(context: Context) : View(context) {
         val oy = r.top.roundToInt().toFloat()
         val vl = max(r.left, 0f); val vt = max(r.top, 0f)
         val vr = min(r.right, width.toFloat()); val vb = min(r.bottom, height.toFloat())
-        if (vr <= vl || vb <= vt) return
+        if (vr <= vl || vb <= vt) return true
         val tx0 = ((vl - ox) / k / TILE).toInt().coerceAtLeast(0)
         val ty0 = ((vt - oy) / k / TILE).toInt().coerceAtLeast(0)
         val tx1 = min(((vr - ox) / k / TILE).toInt(), (pw - 1) / TILE)
         val ty1 = min(((vb - oy) / k / TILE).toInt(), (ph - 1) / TILE)
         val exact = abs(k - 1f) < 1e-4f
         for (ty in ty0..ty1) for (tx in tx0..tx1) {
-            val key = TileKey(i, lv, tx, ty)
-            val bmp = rend.tile(key)
+            val key = TileKey(i, lv, tx, ty, ver)
+            var bmp = rend.tile(key)
             wanted?.add(key)
             if (bmp == null) {
+                all = false
                 missing?.add(key)
-                continue
+                if (oldVer >= 0) bmp = rend.tile(TileKey(i, lv, tx, ty, oldVer))
+                if (bmp == null) continue
             }
             val sw = min(TILE, pw - tx * TILE)
             val sh = min(TILE, ph - ty * TILE)
@@ -358,6 +392,7 @@ class PdfView(context: Context) : View(context) {
                 canvas.drawBitmap(bmp, src, dstF, smooth)
             }
         }
+        return all
     }
 
     // ---- touch ---------------------------------------------------------------------
@@ -506,80 +541,286 @@ class PdfView(context: Context) : View(context) {
         return super.onHoverEvent(e)
     }
 
-    // ---- pen tools ---------------------------------------------------------------------
+    // ---- pen tools: Draw and Mark ------------------------------------------------------
 
-    /** A freehand stroke, in page coordinates (points). Not saved yet (milestone 4). */
-    private class Stroke(val page: Int) {
-        var pts = FloatArray(64)
+    /** Mark style and colours, set by the toolbar. */
+    var markStyle = MarkStyle.HIGHLIGHT
+    var markRgb: FloatArray = Style.HIGHLIGHT_COLORS[Style.DEFAULT_HIGHLIGHT].second
+    var inkRgb: FloatArray = Style.HIGHLIGHT_COLORS[Style.DEFAULT_DRAW].second
+
+    /** A freehand stroke in page coordinates (points); becomes a straight line if held still. */
+    private class Stroke(val page: Int, val rgb: FloatArray) {
+        var pts = FloatArray(256)
         var n = 0
+        var straight = false
+        var endX = 0f
+        var endY = 0f
         fun add(x: Float, y: Float) {
             if (n + 2 > pts.size) pts = pts.copyOf(pts.size * 2)
             pts[n++] = x; pts[n++] = y
         }
     }
 
-    private val strokes = ArrayList<Stroke>()
+    /** A mark being dragged over the text: characters i..j. */
+    private class MarkDrag(val page: Int, val text: PageText, val i: Int, var j: Int, var rects: List<RectF>)
+
+    /**
+     * Something just added to the page, drawn on top until the page's new tiles are
+     * ready, so the annotation never blinks.
+     */
+    private class Ghost(val page: Int, val stroke: Stroke?, val mark: MarkDrag?, val style: MarkStyle, val rgb: FloatArray) {
+        var ver = 0
+    }
+
     private var stroke: Stroke? = null
+    private var mark: MarkDrag? = null
+    private val ghosts = ArrayList<Ghost>()
+    private val incomplete = HashSet<Int>() // visible pages still waiting for new tiles
+    private var restX = 0f
+    private var restY = 0f
+
     private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(217, 26, 26) // desktop's default ink colour (0.85, 0.1, 0.1)
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
+    private val markLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val markFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val inkPath = android.graphics.Path()
     private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 2f; color = Color.argb(0xc0, 0x30, 0x30, 0x30)
     }
 
+    /** Holding the pen still for half a second turns the stroke into a straight line. */
+    private val hold = Runnable {
+        val s = stroke ?: return@Runnable
+        if (!s.straight && s.n >= 4 && dist(s.pts[0], s.pts[1], s.pts[s.n - 2], s.pts[s.n - 1]) * scale > 8) {
+            s.straight = true
+            s.endX = s.pts[s.n - 2]; s.endY = s.pts[s.n - 1]
+            listener?.onStatus("Straight line: lift the pen to finish (you can still move the end).")
+            invalidate()
+        }
+    }
+
+    private fun dist(x0: Float, y0: Float, x1: Float, y1: Float) =
+        kotlin.math.hypot(x1 - x0, y1 - y0)
+
+    /** Screen point to page coordinates of page [page]. */
+    private fun toPage(page: Int, x: Float, y: Float, out: FloatArray) {
+        pageRect(page, r)
+        val b = doc!!.pageBounds[page]
+        out[0] = (x - r.left) / scale + b.left
+        out[1] = (y - r.top) / scale + b.top
+    }
+
+    private val pt = FloatArray(2)
+
     private fun penToolEvent(e: MotionEvent) {
-        if (tool != Tool.DRAW) return // the other tools come with milestones 4 and 5
         val d = doc ?: return
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                val i = pageAt((e.y + offY) / scale)
-                if (i >= d.pageCount) return
-                pageRect(i, r)
-                stroke = Stroke(i).also { addPoint(it, e.x, e.y) }
-            }
-            MotionEvent.ACTION_MOVE -> {
-                val s = stroke ?: return
-                for (h in 0 until e.historySize) addPoint(s, e.getHistoricalX(0, h), e.getHistoricalY(0, h))
-                addPoint(s, e.x, e.y)
-            }
-            MotionEvent.ACTION_UP -> {
-                stroke?.let { addPoint(it, e.x, e.y); strokes.add(it) }
-                stroke = null
-            }
-            MotionEvent.ACTION_CANCEL -> stroke = null
+        if (!d.editable) {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) listener?.onStatus("This document cannot be annotated.")
+            return
+        }
+        when (tool) {
+            Tool.DRAW -> drawEvent(e)
+            Tool.MARK -> markEvent(e)
+            else -> {}
         }
         invalidate()
     }
 
-    private fun addPoint(s: Stroke, x: Float, y: Float) {
-        pageRect(s.page, r)
-        val b = doc!!.pageBounds[s.page]
-        s.add((x - r.left) / scale + b.left, (y - r.top) / scale + b.top)
+    private fun drawEvent(e: MotionEvent) {
+        val d = doc!!
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val i = pageAt((e.y + offY) / scale)
+                if (i >= d.pageCount) return
+                toPage(i, e.x, e.y, pt)
+                stroke = Stroke(i, inkRgb).also { it.add(pt[0], pt[1]) }
+                restX = pt[0]; restY = pt[1]
+                removeCallbacks(hold)
+                postDelayed(hold, Style.HOLD_MS)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val s = stroke ?: return
+                for (h in 0..e.historySize) {
+                    val x = if (h < e.historySize) e.getHistoricalX(0, h) else e.x
+                    val y = if (h < e.historySize) e.getHistoricalY(0, h) else e.y
+                    toPage(s.page, x, y, pt)
+                    if (s.straight) {
+                        s.endX = pt[0]; s.endY = pt[1]
+                    } else {
+                        // skip samples closer than 0.2 pt: the file stays small, the line identical
+                        if (dist(s.pts[s.n - 2], s.pts[s.n - 1], pt[0], pt[1]) >= 0.2f) s.add(pt[0], pt[1])
+                        if (dist(restX, restY, pt[0], pt[1]) * scale > 3) { // still moving
+                            restX = pt[0]; restY = pt[1]
+                            removeCallbacks(hold)
+                            postDelayed(hold, Style.HOLD_MS)
+                        }
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                removeCallbacks(hold)
+                val s = stroke ?: return
+                stroke = null
+                val p = s.pts
+                if (s.straight) {
+                    listener?.onStatus(null)
+                    if (d.addLine(s.page, p[0], p[1], s.endX, s.endY, s.rgb)) committed(Ghost(s.page, s, null, markStyle, s.rgb))
+                } else {
+                    var far = 0f
+                    var k = 2
+                    while (k < s.n) { far = max(far, dist(p[0], p[1], p[k], p[k + 1])); k += 2 }
+                    // a tap or a tiny slip is not a drawing
+                    if (s.n >= 4 && far * scale > 3 && d.addInk(s.page, p, s.n, s.rgb)) {
+                        committed(Ghost(s.page, s, null, markStyle, s.rgb))
+                    }
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(hold)
+                stroke = null
+            }
+        }
+    }
+
+    private fun markEvent(e: MotionEvent) {
+        val d = doc!!
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val i = pageAt((e.y + offY) / scale)
+                if (i >= d.pageCount) return
+                val text = d.pageText(i)
+                if (text == null || text.size == 0) {
+                    listener?.onStatus("No text on this page.")
+                    return
+                }
+                toPage(i, e.x, e.y, pt)
+                if (!text.onText(pt[0], pt[1], max(2f, 10f / scale))) {
+                    listener?.onStatus("Start the stroke on the text.")
+                    return
+                }
+                listener?.onStatus(null)
+                val n = text.nearest(pt[0], pt[1])
+                mark = MarkDrag(i, text, n, n, text.lineRects(n, n))
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val m = mark ?: return
+                toPage(m.page, e.x, e.y, pt)
+                val j = m.text.nearest(pt[0], pt[1])
+                if (j != m.j) {
+                    m.j = j
+                    m.rects = m.text.lineRects(m.i, j)
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val m = mark ?: return
+                mark = null
+                if (m.rects.isNotEmpty() && d.addMarkup(m.page, markStyle, m.rects, markRgb)) {
+                    committed(Ghost(m.page, null, m, markStyle, markRgb))
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> mark = null
+        }
+    }
+
+    private fun committed(g: Ghost) {
+        val rend = renderer ?: return
+        rend.pageChanged(g.page)
+        g.ver = rend.version(g.page)
+        ghosts.add(g)
+        listener?.onEdited()
+    }
+
+    /** Undo the last annotation change. */
+    fun undo() {
+        val d = doc ?: return
+        val page = d.undo() ?: return
+        renderer?.pageChanged(page)
+        ghosts.clear()
+        listener?.onEdited()
+        invalidate()
     }
 
     private fun drawStroke(canvas: Canvas, s: Stroke) {
         pageRect(s.page, r)
         val b = doc!!.pageBounds[s.page]
         val p = s.pts
+        fun sx(x: Float) = r.left + (x - b.left) * scale
+        fun sy(y: Float) = r.top + (y - b.top) * scale
+        inkPaint.color = Style.argb(s.rgb)
         inkPath.rewind()
-        inkPath.moveTo(r.left + (p[0] - b.left) * scale, r.top + (p[1] - b.top) * scale)
-        var k = 2
-        while (k < s.n) {
-            inkPath.lineTo(r.left + (p[k] - b.left) * scale, r.top + (p[k + 1] - b.top) * scale)
-            k += 2
+        inkPath.moveTo(sx(p[0]), sy(p[1]))
+        if (s.straight) {
+            inkPath.lineTo(sx(s.endX), sy(s.endY))
+        } else {
+            var k = 2
+            while (k < s.n) {
+                inkPath.lineTo(sx(p[k]), sy(p[k + 1])); k += 2
+            }
+            if (s.n == 2) inkPath.rLineTo(0.01f, 0f) // a dot
         }
-        if (s.n == 2) inkPath.rLineTo(0.01f, 0f) // a dot
         canvas.drawPath(inkPath, inkPaint)
     }
 
+    /** Live look of a mark, as on the desktop (the PDF's own appearance replaces it). */
+    private fun drawMark(canvas: Canvas, m: MarkDrag, style: MarkStyle, rgb: FloatArray) {
+        pageRect(m.page, r)
+        val b = doc!!.pageBounds[m.page]
+        val z = scale
+        if (style == MarkStyle.HIGHLIGHT) {
+            markFillPaint.color = Style.argb(Style.lighter(rgb), 160)
+            for (q in m.rects) {
+                canvas.drawRect(r.left + (q.left - b.left) * z, r.top + (q.top - b.top) * z,
+                    r.left + (q.right - b.left) * z, r.top + (q.bottom - b.top) * z, markFillPaint)
+            }
+            return
+        }
+        markLinePaint.color = Style.argb(rgb)
+        markLinePaint.strokeWidth = max(1f, 0.8f * z)
+        for (q in m.rects) {
+            val x0 = r.left + (q.left - b.left) * z
+            val x1 = r.left + (q.right - b.left) * z
+            val top = r.top + (q.top - b.top) * z
+            val h = q.height() * z
+            when (style) {
+                MarkStyle.STRIKEOUT -> canvas.drawLine(x0, top + h * 0.55f, x1, top + h * 0.55f, markLinePaint)
+                MarkStyle.UNDERLINE -> canvas.drawLine(x0, top + h * 0.88f, x1, top + h * 0.88f, markLinePaint)
+                else -> { // wavy
+                    val y = top + h * 0.92f
+                    val amp = 1.2f * z
+                    val step = 2f * z
+                    inkPath.rewind()
+                    var x = x0
+                    var up = true
+                    inkPath.moveTo(x, y - amp)
+                    while (x <= x1) {
+                        inkPath.lineTo(x, if (up) y - amp else y + amp)
+                        x += step; up = !up
+                    }
+                    canvas.drawPath(inkPath, markLinePaint)
+                }
+            }
+        }
+    }
+
     private fun drawOverlays(canvas: Canvas) {
-        inkPaint.strokeWidth = max(1f, INK_WIDTH * scale)
-        for (s in strokes) drawStroke(canvas, s)
+        inkPaint.strokeWidth = max(1f, Style.INK_WIDTH * scale)
+        // Ghosts stay until their page has been rendered again with the new annotation.
+        ghosts.removeAll { g ->
+            val visible = g.page in visiblePages
+            if (visible && g.page in incomplete) {
+                g.stroke?.let { drawStroke(canvas, it) }
+                g.mark?.let { drawMark(canvas, it, g.style, g.rgb) }
+                false
+            } else {
+                !visible || (renderer?.version(g.page) ?: 0) >= g.ver
+            }
+        }
+        if (ghosts.isNotEmpty()) postInvalidateOnAnimation()
         stroke?.let { drawStroke(canvas, it) }
+        mark?.let { drawMark(canvas, it, markStyle, markRgb) }
         if (tool != Tool.VIEW && penHover && !hoverX.isNaN()) {
             canvas.drawCircle(hoverX, hoverY, 6f * resources.displayMetrics.density, cursorPaint)
         }
@@ -726,6 +967,5 @@ class PdfView(context: Context) : View(context) {
         private const val GAP = 8f     // points between pages
         private const val MARGIN = 6f  // pixels left and right at fit width
         private const val PALM_MS = 250L // finger ignored this long after the pen was near
-        private const val INK_WIDTH = 1f // points, as on the desktop
     }
 }

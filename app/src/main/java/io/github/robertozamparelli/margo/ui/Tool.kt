@@ -13,8 +13,8 @@ enum class Tool(val label: String, val hint: String) {
         "Drag a rectangle with the pen and type · tap a word first for an arrow · " +
             "tap a comment to select / move / delete it",
     ),
-    MARK("Mark", "Drag the pen over the text to mark it · H U X W change the style"),
-    DRAW("Draw", "Draw with the pen · fingers still scroll and zoom"),
+    MARK("Mark", "Stroke over the text with the pen, letter by letter"),
+    DRAW("Draw", "Draw with the pen; hold it still for half a second to make the line straight"),
 }
 
 enum class MarkStyle(val label: String, val key: Char) {

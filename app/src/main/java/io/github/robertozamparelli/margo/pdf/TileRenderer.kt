@@ -13,11 +13,14 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
 
-/** A square piece of a page rendered at a given zoom level (level = pixels per point × 1024). */
-data class TileKey(val page: Int, val level: Int, val tx: Int, val ty: Int)
+/**
+ * A square piece of a page rendered at a given zoom level (level = pixels per point × 1024).
+ * [ver] is the page's version: it goes up each time the page's annotations change.
+ */
+data class TileKey(val page: Int, val level: Int, val tx: Int, val ty: Int, val ver: Int = 0)
 
 /** A whole page at low resolution, shown while tiles are on their way. */
-data class PreviewKey(val page: Int)
+data class PreviewKey(val page: Int, val ver: Int = 0)
 
 /**
  * Renders page previews and tiles on background threads. All public methods are called
@@ -41,8 +44,24 @@ class TileRenderer(private val doc: PdfDocument, private val onReady: () -> Unit
         }
     }
 
-    private val previews = object : LruCache<Int, Bitmap>(PREVIEW_BYTES) {
-        override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
+    private val previews = object : LruCache<PreviewKey, Bitmap>(PREVIEW_BYTES) {
+        override fun sizeOf(key: PreviewKey, value: Bitmap) = value.byteCount
+    }
+
+    private val version = HashMap<Int, Int>()
+    private val previous = HashMap<Int, Int>()
+
+    /** Current version of [page]; tiles of older versions are only drawn as stand-ins. */
+    fun version(page: Int) = version[page] ?: 0
+
+    /** The version before the last change, or -1. */
+    fun previousVersion(page: Int) = previous[page] ?: -1
+
+    /** The page's content changed: render it again (old tiles stay visible meanwhile). */
+    fun pageChanged(page: Int) {
+        val v = version(page)
+        previous[page] = v
+        version[page] = v + 1
     }
 
     // Newest request first: what the user is looking at now matters more than what
@@ -56,7 +75,7 @@ class TileRenderer(private val doc: PdfDocument, private val onReady: () -> Unit
 
     fun tile(key: TileKey): Bitmap? = tiles.get(key)
 
-    fun preview(page: Int): Bitmap? = previews.get(page)
+    fun preview(key: PreviewKey): Bitmap? = previews.get(key)
 
     /** Queue rendering of tiles/previews not in cache. Set [wanted] first. */
     fun request(keys: Collection<Any>) {
@@ -85,7 +104,7 @@ class TileRenderer(private val doc: PdfDocument, private val onReady: () -> Unit
             if (dead || bmp == null) return@post
             when (key) {
                 is TileKey -> tiles.put(key, bmp)
-                is PreviewKey -> previews.put(key.page, bmp)
+                is PreviewKey -> previews.put(key, bmp)
             }
             onReady()
         }

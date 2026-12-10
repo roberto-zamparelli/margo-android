@@ -15,6 +15,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import io.github.robertozamparelli.margo.pdf.Style
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -77,6 +87,17 @@ class MainActivity : ComponentActivity() {
     private var askPage by mutableStateOf(false)
     private var tool by mutableStateOf(Tool.VIEW)
     private var markStyle by mutableStateOf(MarkStyle.HIGHLIGHT)
+    private var status by mutableStateOf<String?>(null)
+    private var canUndo by mutableStateOf(false)
+
+    /** Colour index per mark style and for drawing (as on the desktop). */
+    private val colors = mutableStateMapOf<String, Int>(
+        MarkStyle.HIGHLIGHT.name to Style.DEFAULT_HIGHLIGHT,
+        MarkStyle.UNDERLINE.name to Style.DEFAULT_LINE_MARK,
+        MarkStyle.STRIKEOUT.name to Style.DEFAULT_LINE_MARK,
+        MarkStyle.SQUIGGLY.name to Style.DEFAULT_LINE_MARK,
+        "DRAW" to Style.DEFAULT_DRAW,
+    )
 
     private lateinit var pdfView: PdfView
 
@@ -115,6 +136,14 @@ class MainActivity : ComponentActivity() {
                     backCallback.isEnabled = canBack
                 }
 
+                override fun onStatus(msg: String?) {
+                    status = msg
+                }
+
+                override fun onEdited() {
+                    canUndo = pdf?.canUndo() == true
+                }
+
                 override fun onExternalLink(uri: String) {
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
@@ -148,6 +177,9 @@ class MainActivity : ComponentActivity() {
                 pdf = d
                 page = 0
                 pdfView.setDocument(d)
+                syncPen()
+                canUndo = false
+                status = null
                 old?.close()
             }.onFailure { e ->
                 toast("Cannot open the PDF: ${e.message ?: e.javaClass.simpleName}")
@@ -175,6 +207,33 @@ class MainActivity : ComponentActivity() {
     private fun selectTool(t: Tool, toggle: Boolean = true) {
         tool = if (toggle && t == tool) Tool.VIEW else t
         pdfView.tool = tool
+        status = null
+    }
+
+    private fun colorContext() = if (tool == Tool.DRAW) "DRAW" else markStyle.name
+
+    /** Push the current style and colours to the page view. */
+    private fun syncPen() {
+        pdfView.markStyle = markStyle
+        pdfView.markRgb = Style.HIGHLIGHT_COLORS[colors[markStyle.name]!!].second
+        pdfView.inkRgb = Style.HIGHLIGHT_COLORS[colors["DRAW"]!!].second
+    }
+
+    private fun chooseMarkStyle(st: MarkStyle) {
+        markStyle = st
+        if (tool != Tool.MARK) selectTool(Tool.MARK, toggle = false)
+        syncPen()
+    }
+
+    /** Keys 1–6 / swatches: colour of the current mark style or of drawing. */
+    private fun setColor(i: Int) {
+        if (tool != Tool.MARK && tool != Tool.DRAW) selectTool(Tool.MARK, toggle = false)
+        colors[colorContext()] = i
+        syncPen()
+    }
+
+    private fun undo() {
+        pdfView.undo()
     }
 
     // Keys the page view did not use: the desktop's tool shortcuts.
@@ -185,13 +244,26 @@ class MainActivity : ComponentActivity() {
                 KeyEvent.KEYCODE_C -> selectTool(Tool.COMMENT, toggle = false)
                 KeyEvent.KEYCODE_D -> selectTool(Tool.DRAW, toggle = false)
                 KeyEvent.KEYCODE_V, KeyEvent.KEYCODE_ESCAPE -> selectTool(Tool.VIEW, toggle = false)
+                in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_6 -> setColor(keyCode - KeyEvent.KEYCODE_1)
                 else -> {
                     val style = MarkStyle.entries.firstOrNull { KeyEvent.keyCodeFromString("KEYCODE_${it.key}") == keyCode }
                         ?: return super.onKeyDown(keyCode, event)
-                    markStyle = style
-                    selectTool(Tool.MARK, toggle = false)
+                    chooseMarkStyle(style)
                 }
             }
+            return true
+        }
+        if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Z) {
+            undo()
+            return true
+        }
+        // Debug builds: Ctrl+Shift+D writes a copy of the annotated PDF into the app's cache
+        // (adb exec-out run-as io.github.robertozamparelli.margo cat cache/debug-save.pdf > x.pdf).
+        if (BuildConfig.DEBUG && pdf != null && event.isCtrlPressed && event.isShiftPressed && keyCode == KeyEvent.KEYCODE_D) {
+            val f = java.io.File(cacheDir, "debug-save.pdf")
+            runCatching { pdf!!.saveCopy(f.absolutePath) }
+                .onSuccess { toast("Saved a copy to ${f.name}") }
+                .onFailure { toast("Debug save failed: ${it.message}") }
             return true
         }
         if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_G) {
@@ -218,7 +290,7 @@ class MainActivity : ComponentActivity() {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                 Toolbar()
-                if (pdf != null && tool != Tool.VIEW) HintRow()
+                if (pdf != null && (tool != Tool.VIEW || status != null)) OptionsRow()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     // Always in the composition, so the view (and its caches) is never recreated.
                     AndroidView(factory = { pdfView }, modifier = Modifier.fillMaxSize())
@@ -278,29 +350,62 @@ class MainActivity : ComponentActivity() {
                     ) { Text(t.label) }
                 }
                 Spacer(Modifier.width(16.dp))
+                TextButton(onClick = { undo() }, enabled = canUndo) { Text("Undo") }
                 TextButton(onClick = { askPage = true }) { Text("${page + 1} / ${d.pageCount}") }
                 TextButton(onClick = { pdfView.fitWidth() }) { Text("Fit width") }
             }
         }
     }
 
-    /** Second row, as on the desktop: what the active tool does. */
+    /** Second row, as on the desktop: the tool's options (styles, colours) and a hint. */
     @Composable
-    private fun HintRow() {
-        val pending = when (tool) {
-            Tool.DRAW -> "  (test only: strokes are not saved yet)"
-            Tool.VIEW -> ""
-            else -> "  (not available yet)"
+    private fun OptionsRow() {
+        Row(
+            Modifier.fillMaxWidth().height(40.dp).background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (tool == Tool.MARK) {
+                for (st in MarkStyle.entries) {
+                    val on = st == markStyle
+                    TextButton(
+                        onClick = { chooseMarkStyle(st) },
+                        colors = if (on) ButtonDefaults.textButtonColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        ) else ButtonDefaults.textButtonColors(),
+                    ) { Text(st.label, style = MaterialTheme.typography.bodySmall) }
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            if (tool == Tool.MARK || tool == Tool.DRAW) {
+                val current = colors[colorContext()]
+                Style.HIGHLIGHT_COLORS.forEachIndexed { i, (name, rgb) ->
+                    val c = if (tool == Tool.MARK && markStyle == MarkStyle.HIGHLIGHT) Style.lighter(rgb) else rgb
+                    Box(
+                        Modifier.padding(horizontal = 4.dp).size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(c[0], c[1], c[2]))
+                            .border(
+                                if (i == current) 3.dp else 1.dp,
+                                if (i == current) MaterialTheme.colorScheme.primary else Color.Gray,
+                                CircleShape,
+                            )
+                            .clickable { setColor(i) }
+                            .semantics { contentDescription = name },
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            val pending = if (tool == Tool.SELECT || tool == Tool.COMMENT) "  (not available yet)" else ""
+            val hint = status ?: (tool.hint + pending)
+            Text(
+                hint,
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
-        val text = if (tool == Tool.MARK) "${markStyle.label}: ${tool.hint}" else tool.hint
-        Text(
-            text + pending,
-            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            style = MaterialTheme.typography.bodySmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 
     @Composable
