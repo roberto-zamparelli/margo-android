@@ -68,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
+import io.github.robertozamparelli.margo.comment.COMMENT_COLORS
 import io.github.robertozamparelli.margo.debug.InputLog
 import io.github.robertozamparelli.margo.pdf.PdfDocument
 import io.github.robertozamparelli.margo.ui.MarkStyle
@@ -89,6 +90,9 @@ class MainActivity : ComponentActivity() {
     private var markStyle by mutableStateOf(MarkStyle.HIGHLIGHT)
     private var status by mutableStateOf<String?>(null)
     private var canUndo by mutableStateOf(false)
+    private var selection by mutableStateOf<String?>(null) // "comment", "annotation" or null
+    private var typing by mutableStateOf(false)
+    private var commentColor by mutableIntStateOf(0)
 
     /** Colour index per mark style and for drawing (as on the desktop). */
     private val colors = mutableStateMapOf<String, Int>(
@@ -141,6 +145,17 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onEdited() {
+                    canUndo = pdf?.canUndo() == true
+                }
+
+                override fun onSelectionChanged(kind: String?) {
+                    selection = kind
+                    if (kind == "comment") syncCommentColor()
+                }
+
+                override fun onSessionChanged(active: Boolean) {
+                    typing = active
+                    if (active) syncCommentColor()
                     canUndo = pdf?.canUndo() == true
                 }
 
@@ -236,6 +251,20 @@ class MainActivity : ComponentActivity() {
         pdfView.undo()
     }
 
+    /** Show as current the colour of the comment being typed or selected. */
+    private fun syncCommentColor() {
+        val c = pdfView.currentCommentColor()
+        val i = COMMENT_COLORS.indexOfFirst { (_, rgb) -> (0..2).all { k -> kotlin.math.abs(rgb[k] - c[k]) < 0.01 } }
+        if (i >= 0) commentColor = i
+    }
+
+    private fun pickCommentColor(i: Int) {
+        commentColor = i
+        pdfView.changeCommentColor(COMMENT_COLORS[i].second)
+    }
+
+    private val commentContext get() = tool == Tool.COMMENT || typing || selection == "comment"
+
     // Keys the page view did not use: the desktop's tool shortcuts.
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (pdf != null && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
@@ -244,7 +273,9 @@ class MainActivity : ComponentActivity() {
                 KeyEvent.KEYCODE_C -> selectTool(Tool.COMMENT, toggle = false)
                 KeyEvent.KEYCODE_D -> selectTool(Tool.DRAW, toggle = false)
                 KeyEvent.KEYCODE_V, KeyEvent.KEYCODE_ESCAPE -> selectTool(Tool.VIEW, toggle = false)
-                in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_6 -> setColor(keyCode - KeyEvent.KEYCODE_1)
+                in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_3 ->
+                    if (commentContext) pickCommentColor(keyCode - KeyEvent.KEYCODE_1) else setColor(keyCode - KeyEvent.KEYCODE_1)
+                in KeyEvent.KEYCODE_4..KeyEvent.KEYCODE_6 -> if (!commentContext) setColor(keyCode - KeyEvent.KEYCODE_1)
                 else -> {
                     val style = MarkStyle.entries.firstOrNull { KeyEvent.keyCodeFromString("KEYCODE_${it.key}") == keyCode }
                         ?: return super.onKeyDown(keyCode, event)
@@ -290,7 +321,7 @@ class MainActivity : ComponentActivity() {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                 Toolbar()
-                if (pdf != null && (tool != Tool.VIEW || status != null)) OptionsRow()
+                if (pdf != null && (tool != Tool.VIEW || status != null || selection != null || typing)) OptionsRow()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     // Always in the composition, so the view (and its caches) is never recreated.
                     AndroidView(factory = { pdfView }, modifier = Modifier.fillMaxSize())
@@ -396,7 +427,27 @@ class MainActivity : ComponentActivity() {
                 }
                 Spacer(Modifier.width(12.dp))
             }
-            val pending = if (tool == Tool.SELECT || tool == Tool.COMMENT) "  (not available yet)" else ""
+            if (commentContext && tool != Tool.MARK && tool != Tool.DRAW) {
+                COMMENT_COLORS.forEachIndexed { i, (name, rgb) ->
+                    Box(
+                        Modifier.padding(horizontal = 4.dp).size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(rgb[0].toFloat(), rgb[1].toFloat(), rgb[2].toFloat()))
+                            .border(
+                                if (i == commentColor) 3.dp else 1.dp,
+                                if (i == commentColor) MaterialTheme.colorScheme.primary else Color.Gray,
+                                CircleShape,
+                            )
+                            .clickable { pickCommentColor(i) }
+                            .semantics { contentDescription = name },
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            if (typing) TextButton(onClick = { pdfView.commitSession() }) { Text("Done") }
+            if (selection == "comment" && !typing) TextButton(onClick = { pdfView.editSelected() }) { Text("Edit") }
+            if (selection != null && !typing) TextButton(onClick = { pdfView.deleteSelected() }) { Text("Delete") }
+            val pending = if (tool == Tool.SELECT) "  (not available yet)" else ""
             val hint = status ?: (tool.hint + pending)
             Text(
                 hint,

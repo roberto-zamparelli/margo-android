@@ -9,11 +9,23 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.view.GestureDetector
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.OverScroller
+import io.github.robertozamparelli.margo.comment.Box
+import io.github.robertozamparelli.margo.comment.COMMENT_COLORS
+import io.github.robertozamparelli.margo.comment.FreeSpace
+import io.github.robertozamparelli.margo.comment.Helv
+import io.github.robertozamparelli.margo.comment.LEADER_LIGHTEN
+import io.github.robertozamparelli.margo.comment.LEADER_WIDTH
+import io.github.robertozamparelli.margo.comment.LINE_SPACING
+import io.github.robertozamparelli.margo.comment.Layout
+import io.github.robertozamparelli.margo.comment.TextLine
+import io.github.robertozamparelli.margo.comment.lighter
+import io.github.robertozamparelli.margo.comment.textBox
 import io.github.robertozamparelli.margo.pdf.PageText
 import io.github.robertozamparelli.margo.pdf.PdfDocument
 import io.github.robertozamparelli.margo.pdf.Style
@@ -42,6 +54,10 @@ class PdfView(context: Context) : View(context) {
         fun onStatus(msg: String?)
         /** The document was changed (or a change undone). */
         fun onEdited()
+        /** An annotation was selected ("comment", "annotation") or deselected (null). */
+        fun onSelectionChanged(kind: String?)
+        /** A comment is being typed (true) or no longer (false). */
+        fun onSessionChanged(active: Boolean)
     }
 
     var listener: Listener? = null
@@ -93,6 +109,11 @@ class PdfView(context: Context) : View(context) {
         ghosts.clear()
         stroke = null
         mark = null
+        session = null
+        cdrag = null
+        pendingAnchor = null
+        selPage = -1
+        selBox = null
         fitMode = null
         notifyHistory()
         currentPage = -1
@@ -244,6 +265,35 @@ class PdfView(context: Context) : View(context) {
         ).apply { intersect(b) }
         contentBoxes[i] = box
         return box
+    }
+
+    // When a toolbar row appears or goes (e.g. on selecting a comment), the view's top edge
+    // moves: scroll by the same amount, so that the page does not jump under the pen.
+    private var lastTop = Int.MIN_VALUE
+    private var lastWidth = 0
+
+    private val winPos = IntArray(2)
+
+    private val keepInPlace = android.view.ViewTreeObserver.OnPreDrawListener {
+        getLocationInWindow(winPos)
+        val top = winPos[1]
+        if (doc != null && lastTop != Int.MIN_VALUE && top != lastTop && width == lastWidth) {
+            offY += top - lastTop
+            clamp()
+        }
+        lastTop = top
+        lastWidth = width
+        true
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        viewTreeObserver.addOnPreDrawListener(keepInPlace)
+    }
+
+    override fun onDetachedFromWindow() {
+        viewTreeObserver.removeOnPreDrawListener(keepInPlace)
+        super.onDetachedFromWindow()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -428,12 +478,12 @@ class PdfView(context: Context) : View(context) {
         }
 
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-            tapLink(e.x, e.y)
+            tap(e.x, e.y)
             return true
         }
 
         override fun onDoubleTap(e: MotionEvent): Boolean {
-            cycleFit(e.x, e.y)
+            if (!doubleTapComment(e.x, e.y)) cycleFit(e.x, e.y)
             return true
         }
     })
@@ -447,6 +497,9 @@ class PdfView(context: Context) : View(context) {
     /** The active pen tool. */
     var tool: Tool = Tool.VIEW
         set(value) {
+            commitSession() // as on the desktop, changing tool finishes the comment
+            clearSelection()
+            pendingAnchor = null
             field = value
             invalidate()
         }
@@ -476,7 +529,7 @@ class PdfView(context: Context) : View(context) {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             scroller.forceFinished(true)
             val g = when {
-                pen && tool != Tool.VIEW -> Gesture.PEN_TOOL
+                pen && (tool != Tool.VIEW || session != null || onSelectedComment(e.x, e.y)) -> Gesture.PEN_TOOL
                 !pen && palmSuspect(e.eventTime) -> Gesture.IGNORE
                 else -> Gesture.NAV
             }
@@ -568,9 +621,14 @@ class PdfView(context: Context) : View(context) {
      * Something just added to the page, drawn on top until the page's new tiles are
      * ready, so the annotation never blinks.
      */
-    private class Ghost(val page: Int, val stroke: Stroke?, val mark: MarkDrag?, val style: MarkStyle, val rgb: FloatArray) {
+    private class Ghost(
+        val page: Int, val stroke: Stroke?, val mark: MarkDrag?, val style: MarkStyle, val rgb: FloatArray,
+        val comment: GhostComment? = null,
+    ) {
         var ver = 0
     }
+
+    private class GhostComment(val lines: List<TextLine>, val marks: List<TextLine>, val fs: Double, val color: DoubleArray, val box: Box?)
 
     private var stroke: Stroke? = null
     private var mark: MarkDrag? = null
@@ -621,10 +679,10 @@ class PdfView(context: Context) : View(context) {
             if (e.actionMasked == MotionEvent.ACTION_DOWN) listener?.onStatus("This document cannot be annotated.")
             return
         }
-        when (tool) {
-            Tool.DRAW -> drawEvent(e)
-            Tool.MARK -> markEvent(e)
-            else -> {}
+        when {
+            session != null || cdrag != null || tool == Tool.COMMENT || tool == Tool.VIEW -> commentEvent(e)
+            tool == Tool.DRAW -> drawEvent(e)
+            tool == Tool.MARK -> markEvent(e)
         }
         invalidate()
     }
@@ -736,6 +794,13 @@ class PdfView(context: Context) : View(context) {
     /** Undo the last annotation change. */
     fun undo() {
         val d = doc ?: return
+        if (session != null) { // as on the desktop: undo while typing cancels the comment
+            cancelSession()
+            listener?.onStatus("Comment editing cancelled.")
+            return
+        }
+        clearSelection()
+        listener?.onStatus(null)
         val page = d.undo() ?: return
         renderer?.pageChanged(page)
         ghosts.clear()
@@ -813,6 +878,7 @@ class PdfView(context: Context) : View(context) {
             if (visible && g.page in incomplete) {
                 g.stroke?.let { drawStroke(canvas, it) }
                 g.mark?.let { drawMark(canvas, it, g.style, g.rgb) }
+                g.comment?.let { drawCommentText(canvas, g.page, it.lines, it.marks, it.fs, it.color, it.box) }
                 false
             } else {
                 !visible || (renderer?.version(g.page) ?: 0) >= g.ver
@@ -821,6 +887,7 @@ class PdfView(context: Context) : View(context) {
         if (ghosts.isNotEmpty()) postInvalidateOnAnimation()
         stroke?.let { drawStroke(canvas, it) }
         mark?.let { drawMark(canvas, it, markStyle, markRgb) }
+        drawCommentOverlays(canvas)
         if (tool != Tool.VIEW && penHover && !hoverX.isNaN()) {
             canvas.drawCircle(hoverX, hoverY, 6f * resources.displayMetrics.density, cursorPaint)
         }
@@ -835,14 +902,786 @@ class PdfView(context: Context) : View(context) {
         }
     }
 
+    // ---- comments and selection ----------------------------------------------------------
+    //
+    // As in desktop Margo: drag a rectangle and type; the text flows into the white space.
+    // Tapping a word first gives the comment an arrow to it. A comment (or any annotation)
+    // can be selected; a selected comment can be dragged with the pen, recoloured, edited
+    // (tap it again, or double-tap) or deleted.
+
+    /** Colour for new comments (and for recolouring). */
+    var commentColor: DoubleArray = COMMENT_COLORS[0].second
+
+    private class Session(
+        val page: Int, val rect: Box, val space: FreeSpace, val editing: Boolean,
+        val anchor: Pair<Double, Double>?, var color: DoubleArray,
+    ) {
+        var text = ""
+        var layout: Layout? = null
+        var carets: List<Pair<Double, Double>> = emptyList()
+        var cur = 0
+        var selAnchor: Int? = null      // other end of the selection
+        fun sel(): IntRange? {
+            val a = selAnchor ?: return null
+            if (a == cur) return null
+            return minOf(a, cur) until maxOf(a, cur)
+        }
+    }
+
+    private sealed class CDrag {
+        class Rect(val page: Int, val x0: Double, val y0: Double, var x1: Double, var y1: Double) : CDrag()
+        class Move(val page: Int, val xref: Int, val x0: Double, val y0: Double, val wasSelected: Boolean) : CDrag() {
+            var dx = 0.0
+            var dy = 0.0
+        }
+        class Caret(val sx: Float, val sy: Float) : CDrag()
+    }
+
+    private var session: Session? = null
+    private var cdrag: CDrag? = null
+    private var pendingAnchor: Triple<Int, Double, Double>? = null // page, x, y: the arrow's point
+
+    private var selPage = -1
+    private var selXref = 0
+    private var selBox: Box? = null
+    private var selComment = false
+
+    val inSession get() = session != null
+    val hasSelection get() = selPage >= 0
+    val selectionIsComment get() = selPage >= 0 && selComment
+
+    private val dash = android.graphics.DashPathEffect(floatArrayOf(10f, 6f), 0f)
+    private val rectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 2f; pathEffect = dash; color = Color.rgb(90, 90, 90)
+    }
+    private val selPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 2.5f; pathEffect = dash; color = Color.rgb(40, 110, 230)
+    }
+    private val selFill = Paint().apply { color = Color.argb(18, 40, 110, 230) }
+    private val slotFill = Paint().apply { color = Color.argb(28, 80, 140, 255) }
+    private val selTextFill = Paint().apply { color = Color.argb(90, 60, 120, 255) }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = android.graphics.Typeface.SANS_SERIF; isSubpixelText = true
+    }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pp = FloatArray(2)
+
+    private fun argb(c: DoubleArray, alpha: Int = 255) =
+        Color.argb(alpha, (c[0] * 255).toInt(), (c[1] * 255).toInt(), (c[2] * 255).toInt())
+
+    /** Page under the screen point, with the point in page coordinates in [pp]; -1 if none. */
+    private fun pagePoint(x: Float, y: Float): Int {
+        val d = doc ?: return -1
+        val i = pageAt((y + offY) / scale)
+        if (i >= d.pageCount) return -1
+        toPage(i, x, y, pp)
+        return i
+    }
+
+    private fun sx(page: Int, x: Double): Float {
+        pageRect(page, r); return r.left + ((x - doc!!.pageBounds[page].left) * scale).toFloat()
+    }
+
+    private fun sy(page: Int, y: Double): Float {
+        pageRect(page, r); return r.top + ((y - doc!!.pageBounds[page].top) * scale).toFloat()
+    }
+
+    private fun onSelectedComment(x: Float, y: Float): Boolean {
+        if (!selComment || selPage < 0) return false
+        val pg = pagePoint(x, y)
+        return pg == selPage && selBox?.contains(pp[0].toDouble(), pp[1].toDouble()) == true
+    }
+
+    private fun select(page: Int, a: PdfDocument.AnnotInfo) {
+        selPage = page
+        selXref = a.xref
+        selComment = a.comment != null
+        selBox = a.comment?.box() ?: Box(a.bounds.left.toDouble(), a.bounds.top.toDouble(), a.bounds.right.toDouble(), a.bounds.bottom.toDouble())
+        listener?.onSelectionChanged(if (selComment) "comment" else "annotation")
+        listener?.onStatus(
+            if (selComment) "Comment selected: drag it with the pen to move it, tap it again to edit it."
+            else "Annotation selected.",
+        )
+        invalidate()
+    }
+
+    private fun selectXref(page: Int, xref: Int) {
+        doc?.annots(page)?.firstOrNull { it.xref == xref }?.let { select(page, it) }
+    }
+
+    fun clearSelection() {
+        if (selPage < 0) return
+        selPage = -1
+        selBox = null
+        listener?.onSelectionChanged(null)
+        listener?.onStatus(null)
+        invalidate()
+    }
+
+    /** The annotation under a tap: in the Comment tool only comments count (as on the desktop). */
+    private fun hitAt(page: Int, x: Float, y: Float): PdfDocument.AnnotInfo? {
+        val tol = max(4f, 12f / scale)
+        val a = doc?.annotAt(page, x, y, tol) ?: return null
+        if (tool == Tool.COMMENT && a.comment == null) return null
+        if (tool != Tool.COMMENT && tool != Tool.VIEW) return null
+        return a
+    }
+
+    /** A finger (or the pen with no tool) tapped. */
+    private fun tap(x: Float, y: Float) {
+        val s = session
+        if (s != null) {
+            val pg = pagePoint(x, y)
+            if (pg == s.page && s.rect.contains(pp[0].toDouble(), pp[1].toDouble())) {
+                s.selAnchor = null
+                moveCursor(nearestCaret(pp[0].toDouble(), pp[1].toDouble()))
+            } else {
+                commitSession()
+            }
+            return
+        }
+        if (tapLink(x, y)) return
+        val pg = pagePoint(x, y)
+        if (pg < 0) return clearSelection()
+        val hit = hitAt(pg, pp[0], pp[1])
+        when {
+            hit == null -> clearSelection()
+            hit.comment != null && pg == selPage && hit.xref == selXref -> editComment(pg, hit.xref)
+            else -> select(pg, hit)
+        }
+    }
+
+    private fun doubleTapComment(x: Float, y: Float): Boolean {
+        val s = session
+        if (s != null) {
+            val pg = pagePoint(x, y)
+            if (pg != s.page || !s.rect.contains(pp[0].toDouble(), pp[1].toDouble())) return false
+            // select a word
+            val c = nearestCaret(pp[0].toDouble(), pp[1].toDouble())
+            var a = c
+            var b = c
+            while (a > 0 && !s.text[a - 1].isWhitespace()) a--
+            while (b < s.text.length && !s.text[b].isWhitespace()) b++
+            s.selAnchor = a
+            moveCursor(b)
+            return true
+        }
+        val pg = pagePoint(x, y)
+        if (pg < 0) return false
+        val hit = hitAt(pg, pp[0], pp[1]) ?: return false
+        if (hit.comment == null) return false
+        editComment(pg, hit.xref)
+        return true
+    }
+
+    /** Pen events for comments: rectangles, arrows, moving, the cursor while typing. */
+    private fun commentEvent(e: MotionEvent) {
+        val d = doc ?: return
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                cdrag = null
+                val pg = pagePoint(e.x, e.y)
+                if (pg < 0) return
+                val x = pp[0].toDouble()
+                val y = pp[1].toDouble()
+                val s = session
+                if (s != null) {
+                    if (pg == s.page && s.rect.contains(x, y)) { // cursor / selection inside the comment
+                        val c = nearestCaret(x, y)
+                        s.selAnchor = c
+                        moveCursor(c)
+                        cdrag = CDrag.Caret(e.x, e.y)
+                        return
+                    }
+                    commitSession()
+                }
+                val hit = hitAt(pg, pp[0], pp[1])
+                if (hit != null) {
+                    val was = pg == selPage && hit.xref == selXref
+                    select(pg, hit)
+                    if (hit.comment != null) cdrag = CDrag.Move(pg, hit.xref, x, y, was)
+                    return
+                }
+                clearSelection()
+                if (tool == Tool.COMMENT) cdrag = CDrag.Rect(pg, x, y, x, y)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                when (val c = cdrag) {
+                    is CDrag.Rect -> {
+                        toPage(c.page, e.x, e.y, pp); c.x1 = pp[0].toDouble(); c.y1 = pp[1].toDouble()
+                    }
+                    is CDrag.Move -> {
+                        toPage(c.page, e.x, e.y, pp); c.dx = pp[0] - c.x0; c.dy = pp[1] - c.y0
+                    }
+                    is CDrag.Caret -> {
+                        val s = session ?: return
+                        toPage(s.page, e.x, e.y, pp)
+                        moveCursor(nearestCaret(pp[0].toDouble(), pp[1].toDouble()))
+                    }
+                    null -> {}
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val c = cdrag
+                cdrag = null
+                when (c) {
+                    is CDrag.Caret -> {
+                        val s = session ?: return
+                        val moved = abs(e.x - c.sx) + abs(e.y - c.sy)
+                        if (s.selAnchor == s.cur || moved < 8) s.selAnchor = null // a tap, not a drag
+                    }
+                    is CDrag.Move -> {
+                        if (abs(c.dx) + abs(c.dy) > 1.0) moveComment(c.page, c.xref, c.dx, c.dy)
+                        else if (c.wasSelected) editComment(c.page, c.xref) // tapped again: edit
+                    }
+                    is CDrag.Rect -> rectDone(c, d)
+                    null -> {}
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> cdrag = null
+        }
+    }
+
+    private fun rectDone(c: CDrag.Rect, d: PdfDocument) {
+        val pb = d.pageBounds[c.page]
+        val r0 = Box(min(c.x0, c.x1), min(c.y0, c.y1), max(c.x0, c.x1), max(c.y0, c.y1))
+            .intersect(Box(pb.left.toDouble(), pb.top.toDouble(), pb.right.toDouble(), pb.bottom.toDouble()))
+        val pa = pendingAnchor
+        var anchor = if (pa != null && pa.first == c.page) pa.second to pa.third else null
+        // a "tap" tolerates a little hand movement: under 10 screen pixels
+        val click = max(r0.width, r0.height) * scale < 10
+        when {
+            !click && r0.width >= 15 && r0.height >= 6 -> {
+                pendingAnchor = null
+                if (anchor != null && r0.contains(anchor.first, anchor.second)) anchor = null
+                startSession(c.page, r0, "", false, anchor, commentColor)
+            }
+            click && d.pageText(c.page)?.onText(c.x0.toFloat(), c.y0.toFloat(), 2f) == true -> {
+                pendingAnchor = Triple(c.page, c.x0, c.y0) // (new) point for an arrow
+                listener?.onStatus("Now drag the rectangle for the comment (Esc cancels the arrow).")
+            }
+            anchor != null -> listener?.onStatus("Drag a rectangle (a bit larger) for the comment; Esc cancels the arrow.")
+            click -> listener?.onStatus("Tap on the text to point an arrow at it, or drag a rectangle for a simple comment.")
+            else -> listener?.onStatus("The rectangle is too small for a comment.")
+        }
+    }
+
+    private fun startSession(page: Int, rect: Box, text: String, editing: Boolean, anchor: Pair<Double, Double>?, color: DoubleArray) {
+        val d = doc ?: return
+        val space = d.freeSpace(page, rect) ?: return
+        val s = Session(page, rect, space, editing, anchor, color)
+        session = s
+        if (!setText(text, text.length, quiet = true)) { // should not happen; keep what fits
+            setText("", 0, quiet = true)
+        }
+        val lay = s.layout
+        listener?.onStatus(
+            if (lay == null || lay.slots.isEmpty()) "No white space found in that rectangle."
+            else "Type the comment. Enter = new paragraph, Esc = finish.",
+        )
+        listener?.onSessionChanged(true)
+        requestFocus()
+        val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        imm.restartInput(this)
+        imm.showSoftInput(this, 0)
+        invalidate()
+    }
+
+    /** Lay out [new] text; false (and nothing changes) if it does not fit. */
+    private fun setText(new: String, cur: Int, quiet: Boolean = false): Boolean {
+        val s = session ?: return false
+        val lay = s.space.fit(new)
+        if (lay == null) {
+            if (!quiet) {
+                performHapticFeedback(android.view.HapticFeedbackConstants.REJECT)
+                listener?.onStatus("No more room: the minimum font size has been reached.")
+            }
+            return false
+        }
+        s.text = new
+        s.layout = lay
+        s.cur = cur
+        s.selAnchor = null
+        s.carets = lay.carets(new)
+        if (imeText.toString() != new) pushToIme(false)
+        if (!quiet) listener?.onStatus(String.format(java.util.Locale.US, "Font size %.2f pt.  Enter = new paragraph, Esc = finish.", lay.fs))
+        invalidate()
+        return true
+    }
+
+    /** Insert [t] at the cursor, replacing the selection (or the text being composed). */
+    private fun insert(t: String): Boolean {
+        val s = session ?: return false
+        val clean = t.filter { it == '\n' || Helv.encodable(it) }
+        if (clean.length != t.length) listener?.onStatus("That character is not supported yet.")
+        val (a, b) = s.sel()?.let { it.first to it.last + 1 } ?: (s.cur to s.cur)
+        return setText(s.text.substring(0, a) + clean + s.text.substring(b), a + clean.length)
+    }
+
+    private fun moveCursor(c: Int) {
+        val s = session ?: return
+        s.cur = c.coerceIn(0, s.text.length)
+        pushToIme(false)
+        invalidate()
+    }
+
+    /** Index of the caret closest to (x, y); [only] filters by baseline. */
+    private fun nearestCaret(x: Double, y: Double, only: ((Double) -> Boolean)? = null): Int {
+        val s = session ?: return 0
+        var best = s.cur
+        var bd = Double.MAX_VALUE
+        s.carets.forEachIndexed { c, (cx, cb) ->
+            if (only != null && !only(cb)) return@forEachIndexed
+            val dd = (cx - x) * (cx - x) + 4 * (cb - y) * (cb - y)
+            if (dd < bd) { best = c; bd = dd }
+        }
+        return best
+    }
+
+    /** Finish the comment being typed and write it into the PDF. */
+    fun commitSession() {
+        val s = session ?: return
+        val d = doc ?: return
+        session = null
+        hideKeyboard()
+        val text = s.text
+        val xref = d.endCommentEdit(s.page, s.rect, text, if (text.isBlank()) null else s.layout, s.color, s.anchor)
+        val lay = s.layout
+        if (xref != null || s.editing) {
+            renderer?.pageChanged(s.page)
+            if (xref != null && lay != null) {
+                val g = Ghost(s.page, null, null, markStyle, markRgb, GhostComment(lay.lines, lay.marks, lay.fs, s.color, if (s.anchor != null) textBox(lay) else null))
+                g.ver = renderer?.version(s.page) ?: 0
+                ghosts.add(g)
+            }
+            listener?.onEdited()
+        }
+        listener?.onSessionChanged(false)
+        listener?.onStatus(null)
+        invalidate()
+    }
+
+    private fun cancelSession() {
+        val s = session ?: return
+        session = null
+        hideKeyboard()
+        if (s.editing) {
+            doc?.cancelCommentEdit()
+            renderer?.pageChanged(s.page)
+        }
+        listener?.onSessionChanged(false)
+        invalidate()
+    }
+
+    private fun hideKeyboard() {
+        val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        imm.hideSoftInputFromWindow(windowToken, 0)
+        imm.restartInput(this)
+    }
+
+    /** Edit an existing comment: it leaves the page while being typed. */
+    fun editComment(page: Int, xref: Int) {
+        val d = doc ?: return
+        commitSession()
+        clearSelection()
+        val data = d.beginCommentEdit(page, xref)
+        if (data == null) {
+            listener?.onStatus("Only comments made with Margo can be edited.")
+            return
+        }
+        renderer?.pageChanged(page)
+        startSession(page, data.rect, data.text, true, data.anchor, data.color)
+    }
+
+    fun editSelected() {
+        if (selComment && selPage >= 0) editComment(selPage, selXref)
+    }
+
+    private fun moveComment(page: Int, xref: Int, dx: Double, dy: Double, color: DoubleArray? = null) {
+        val d = doc ?: return
+        val res = d.rewriteComment(page, xref, dx, dy, color)
+        if (res.xref == null) {
+            res.error?.let {
+                performHapticFeedback(android.view.HapticFeedbackConstants.REJECT)
+                listener?.onStatus(it)
+            }
+            invalidate()
+            return
+        }
+        renderer?.pageChanged(page)
+        listener?.onEdited()
+        selectXref(page, res.xref)
+        d.annots(page).firstOrNull { it.xref == res.xref }?.comment?.let { c ->
+            val g = Ghost(page, null, null, markStyle, markRgb, GhostComment(c.lines ?: emptyList(), c.marks, c.fs, c.color, if (c.anchor != null) c.box().let { Box(it.x0 + 2, it.y0 + 2, it.x1 - 2, it.y1 - 2) } else null))
+            g.ver = renderer?.version(page) ?: 0
+            ghosts.add(g)
+        }
+        invalidate()
+    }
+
+    /** Colour for new comments; also recolours the comment being typed, or the selected one. */
+    fun changeCommentColor(rgb: DoubleArray) {
+        commentColor = rgb
+        val s = session
+        if (s != null) {
+            s.color = rgb
+            invalidate()
+        } else if (selComment && selPage >= 0) {
+            moveComment(selPage, selXref, 0.0, 0.0, rgb)
+        }
+    }
+
+    /** Colour shown as current in the toolbar: the comment being typed, the selected one, or the default. */
+    fun currentCommentColor(): DoubleArray {
+        session?.let { return it.color }
+        if (selComment && selPage >= 0) doc?.annots(selPage)?.firstOrNull { it.xref == selXref }?.comment?.let { return it.color }
+        return commentColor
+    }
+
+    fun deleteSelected() {
+        val d = doc ?: return
+        if (selPage < 0) return
+        val page = selPage
+        val xref = selXref
+        clearSelection()
+        if (d.deleteAnnot(page, xref)) {
+            renderer?.pageChanged(page)
+            listener?.onEdited()
+            listener?.onStatus("Deleted (Undo brings it back).")
+        }
+    }
+
+    private fun selectionKey(keyCode: Int): Boolean {
+        when (keyCode) {
+            KeyEvent.KEYCODE_FORWARD_DEL, KeyEvent.KEYCODE_DEL -> if (selPage >= 0) { deleteSelected(); return true }
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (selComment && selPage >= 0) { editSelected(); return true }
+            KeyEvent.KEYCODE_ESCAPE -> {
+                if (selPage >= 0) { clearSelection(); return true }
+                if (pendingAnchor != null) { pendingAnchor = null; listener?.onStatus(null); invalidate(); return true }
+            }
+        }
+        return false
+    }
+
+    private var deadChar = 0
+
+    /** Keys while typing a comment (desktop: key_press with a session). */
+    private fun sessionKey(keyCode: Int, e: KeyEvent): Boolean {
+        val s = session ?: return false
+        val ctrl = e.isCtrlPressed
+        val shift = e.isShiftPressed
+        val n = s.text.length
+        val cb = s.carets.getOrNull(s.cur)?.second ?: 0.0
+        val cx = s.carets.getOrNull(s.cur)?.first ?: 0.0
+        fun move(c: Int) {
+            if (shift) {
+                if (s.selAnchor == null) s.selAnchor = s.cur
+            } else {
+                s.selAnchor = null
+            }
+            moveCursor(c)
+        }
+        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        when {
+            keyCode == KeyEvent.KEYCODE_ESCAPE || (ctrl && keyCode == KeyEvent.KEYCODE_ENTER) -> commitSession()
+            keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER -> insert("\n")
+            keyCode == KeyEvent.KEYCODE_DEL -> when {
+                s.sel() != null -> insert("")
+                s.cur > 0 -> setText(s.text.substring(0, s.cur - 1) + s.text.substring(s.cur), s.cur - 1)
+            }
+            keyCode == KeyEvent.KEYCODE_FORWARD_DEL -> when {
+                s.sel() != null -> insert("")
+                s.cur < n -> setText(s.text.substring(0, s.cur) + s.text.substring(s.cur + 1), s.cur)
+            }
+            ctrl && keyCode == KeyEvent.KEYCODE_A -> { s.selAnchor = 0; moveCursor(n) }
+            ctrl && (keyCode == KeyEvent.KEYCODE_C || keyCode == KeyEvent.KEYCODE_X) -> {
+                val sel = s.sel()
+                if (sel != null) {
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("comment", s.text.substring(sel.first, sel.last + 1)))
+                    if (keyCode == KeyEvent.KEYCODE_X) insert("")
+                }
+            }
+            ctrl && keyCode == KeyEvent.KEYCODE_V -> {
+                val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString() ?: ""
+                insert(t.replace("\r\n", "\n").replace('\t', ' ').map { if (it == '\n' || Helv.encodable(it)) it else '?' }.joinToString(""))
+            }
+            ctrl && keyCode == KeyEvent.KEYCODE_Z -> return false // the activity's undo: cancels the comment
+            keyCode == KeyEvent.KEYCODE_DPAD_LEFT -> {
+                var c = s.cur
+                if (ctrl) { // previous word
+                    while (c > 0 && s.text[c - 1].isWhitespace()) c--
+                    while (c > 0 && !s.text[c - 1].isWhitespace()) c--
+                } else c--
+                move(c)
+            }
+            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                var c = s.cur
+                if (ctrl) { // next word
+                    while (c < n && !s.text[c].isWhitespace()) c++
+                    while (c < n && s.text[c].isWhitespace()) c++
+                } else c++
+                move(c)
+            }
+            keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> {
+                val t = if (keyCode == KeyEvent.KEYCODE_DPAD_UP) s.carets.map { it.second }.filter { it < cb - 0.1 }.maxOrNull()
+                else s.carets.map { it.second }.filter { it > cb + 0.1 }.minOrNull()
+                if (t != null) move(nearestCaret(cx, t) { abs(it - t) < 0.1 })
+            }
+            keyCode == KeyEvent.KEYCODE_MOVE_HOME -> {
+                var c = s.cur
+                if (ctrl) c = 0 else while (c > 0 && abs(s.carets[c - 1].second - cb) < 0.1) c--
+                move(c)
+            }
+            keyCode == KeyEvent.KEYCODE_MOVE_END -> {
+                var c = s.cur
+                if (ctrl) c = n else while (c < n && abs(s.carets[c + 1].second - cb) < 0.1) c++
+                move(c)
+            }
+            ctrl || e.isAltPressed && e.unicodeChar == 0 -> return false
+            else -> {
+                var u = e.unicodeChar
+                if (u == 0) return keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT
+                if (u and KeyCharacterMap.COMBINING_ACCENT != 0) { // dead key: wait for the letter
+                    deadChar = u and KeyCharacterMap.COMBINING_ACCENT_MASK
+                    return true
+                }
+                if (deadChar != 0) {
+                    val combined = KeyEvent.getDeadChar(deadChar, u)
+                    deadChar = 0
+                    if (combined != 0) u = combined
+                }
+                val ch = u.toChar()
+                if (ch.isISOControl()) return false
+                if (Helv.encodable(ch)) insert(ch.toString())
+                else {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.REJECT)
+                    listener?.onStatus("That character is not supported yet.")
+                }
+            }
+        }
+        return true
+    }
+
+    // Keyboards. The input method (on-screen keyboard, and on this tablet also the hardware
+    // keyboard) edits [imeText], a mirror of the comment's text; every change it makes is
+    // checked (does it still fit? only characters Helvetica has) and copied into the session.
+    private val imeText = android.text.SpannableStringBuilder()
+    private var imeSyncing = false
+
+    private fun imm() = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+
+    /** Copy the session's text and cursor into the mirror (after our own edits). */
+    private fun pushToIme(restart: Boolean) {
+        val s = session ?: return
+        val selA = s.sel()?.first ?: s.cur
+        val selB = s.sel()?.let { it.last + 1 } ?: s.cur
+        if (imeText.toString() != s.text) {
+            imeSyncing = true
+            imeText.replace(0, imeText.length, s.text)
+            imeSyncing = false
+            android.view.inputmethod.BaseInputConnection.removeComposingSpans(imeText)
+            if (restart) { android.text.Selection.setSelection(imeText, selA, selB); imm().restartInput(this); return }
+        }
+        android.text.Selection.setSelection(imeText, selA, selB)
+        imm().updateSelection(this, selA, selB, -1, -1)
+    }
+
+    /** The input method changed the mirror: take the change, or undo it if it does not fit. */
+    private fun pullFromIme() {
+        val s = session ?: return
+        val t = imeText.toString()
+        val cur = android.text.Selection.getSelectionEnd(imeText).coerceIn(0, t.length)
+        val start = android.text.Selection.getSelectionStart(imeText).coerceIn(0, t.length)
+        if (t == s.text) {
+            if (cur != s.cur || (start != cur) != (s.sel() != null)) {
+                s.cur = cur
+                s.selAnchor = if (start != cur) start else null
+                invalidate()
+            }
+            return
+        }
+        val clean = t.map { if (it == '\n' || Helv.encodable(it)) it else '\u0000' }.joinToString("")
+        if (clean.contains('\u0000')) {
+            listener?.onStatus("That character is not supported yet.")
+            performHapticFeedback(android.view.HapticFeedbackConstants.REJECT)
+            post { pushToIme(true) }
+            return
+        }
+        if (!setText(t, cur)) post { pushToIme(true) }
+    }
+
+    override fun onCheckIsTextEditor() = session != null
+
+    init {
+        if (android.os.Build.VERSION.SDK_INT >= 33) isAutoHandwritingEnabled = false
+    }
+
+    override fun onCreateInputConnection(outAttrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? {
+        val s = session ?: return null
+        outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN or android.view.inputmethod.EditorInfo.IME_ACTION_NONE
+        imeSyncing = true
+        imeText.clear()
+        imeText.append(s.text)
+        imeSyncing = false
+        val selA = s.sel()?.first ?: s.cur
+        val selB = s.sel()?.let { it.last + 1 } ?: s.cur
+        android.text.Selection.setSelection(imeText, selA, selB)
+        // The pen draws and annotates; it must not start the system's handwriting input
+        // (on Honor tablets, that also swallows the first key typed on the keyboard).
+        if (android.os.Build.VERSION.SDK_INT >= 35) outAttrs.setStylusHandwritingEnabled(false)
+        outAttrs.initialSelStart = selA
+        outAttrs.initialSelEnd = selB
+        outAttrs.setInitialSurroundingText(imeText)
+        return object : android.view.inputmethod.BaseInputConnection(this, true) {
+            private var batch = 0
+            override fun getEditable(): android.text.Editable = imeText
+            private fun log(m: String) {
+                if (io.github.robertozamparelli.margo.BuildConfig.DEBUG) android.util.Log.d("MargoIme", m)
+            }
+            private fun done(r: Boolean): Boolean {
+                log("-> '$imeText' sel=${android.text.Selection.getSelectionStart(imeText)},${android.text.Selection.getSelectionEnd(imeText)} batch=$batch")
+                if (batch == 0) pullFromIme()
+                return r
+            }
+            override fun beginBatchEdit(): Boolean { batch++; return true }
+            override fun endBatchEdit(): Boolean {
+                if (batch > 0) batch--
+                if (batch == 0) pullFromIme()
+                return batch > 0
+            }
+            override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean { log("commitText " + listOf(text, newCursorPosition)); return done(super.commitText(text, newCursorPosition)) }
+            override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean { log("setComposingText " + listOf(text, newCursorPosition)); return done(super.setComposingText(text, newCursorPosition)) }
+            override fun finishComposingText(): Boolean { log("finishComposing"); return done(super.finishComposingText()) }
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean { log("deleteSurroundingText " + listOf(beforeLength, afterLength)); return done(super.deleteSurroundingText(beforeLength, afterLength)) }
+            override fun setSelection(start: Int, end: Int): Boolean { log("setSelection " + listOf(start, end)); return done(super.setSelection(start, end)) }
+            override fun setComposingRegion(start: Int, end: Int): Boolean { log("setComposingRegion " + listOf(start, end)); return done(super.setComposingRegion(start, end)) }
+            override fun getExtractedText(request: android.view.inputmethod.ExtractedTextRequest?, flags: Int): android.view.inputmethod.ExtractedText {
+                log("getExtractedText")
+                return android.view.inputmethod.ExtractedText().apply {
+                    text = imeText.toString()
+                    startOffset = 0
+                    partialStartOffset = -1
+                    partialEndOffset = -1
+                    selectionStart = android.text.Selection.getSelectionStart(imeText)
+                    selectionEnd = android.text.Selection.getSelectionEnd(imeText)
+                }
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                // keys the input method passes on (Enter, arrows, Backspace...) go to our key handling
+                log("sendKeyEvent $event")
+                if (event.action == KeyEvent.ACTION_DOWN) onKeyDown(event.keyCode, event)
+                return true
+            }
+        }
+    }
+
+    /** Text of a comment at its exact positions (as on the desktop: letter by letter). */
+    private fun drawCommentText(canvas: Canvas, page: Int, lines: List<TextLine>, marks: List<TextLine>, fs: Double, color: DoubleArray, box: Box?) {
+        if (box != null) {
+            linePaint.color = argb(lighter(color, LEADER_LIGHTEN))
+            linePaint.strokeWidth = max(1f, (LEADER_WIDTH * scale).toFloat())
+            linePaint.pathEffect = null
+            canvas.drawRect(sx(page, box.x0), sy(page, box.y0), sx(page, box.x1), sy(page, box.y1), linePaint)
+        }
+        textPaint.color = argb(color)
+        textPaint.textSize = (fs * scale).toFloat()
+        for (t in lines + marks) {
+            var cx = t.x
+            val by = sy(page, t.b)
+            for (ch in t.text) {
+                if (!ch.isWhitespace()) canvas.drawText(ch.toString(), sx(page, cx), by, textPaint)
+                cx += Helv.width(ch.toString(), fs)
+            }
+        }
+    }
+
+    private fun drawCommentOverlays(canvas: Canvas) {
+        val d = doc ?: return
+        // selection
+        val sb = selBox
+        if (sb != null && selPage >= 0) {
+            val mv = cdrag as? CDrag.Move
+            val dx = if (mv != null && mv.xref == selXref) mv.dx else 0.0
+            val dy = if (mv != null && mv.xref == selXref) mv.dy else 0.0
+            val l = sx(selPage, sb.x0 - 1.5 + dx)
+            val t = sy(selPage, sb.y0 - 1.5 + dy)
+            val rr = sx(selPage, sb.x1 + 1.5 + dx)
+            val bb = sy(selPage, sb.y1 + 1.5 + dy)
+            canvas.drawRect(l, t, rr, bb, selFill)
+            canvas.drawRect(l, t, rr, bb, selPaint)
+        }
+        // rectangle being drawn
+        val rd = cdrag as? CDrag.Rect
+        if (rd != null) {
+            canvas.drawRect(sx(rd.page, min(rd.x0, rd.x1)), sy(rd.page, min(rd.y0, rd.y1)),
+                sx(rd.page, max(rd.x0, rd.x1)), sy(rd.page, max(rd.y0, rd.y1)), rectPaint)
+        }
+        // arrow being set up: from the word to the pen
+        val s = session
+        val pa = pendingAnchor
+        var line: Pair<Pair<Float, Float>, Pair<Float, Float>>? = null
+        var lineColor = commentColor
+        if (pa != null && pa.first in visiblePages) {
+            val a = sx(pa.first, pa.second) to sy(pa.first, pa.third)
+            val end = when {
+                rd != null && rd.page == pa.first -> sx(rd.page, rd.x0) to sy(rd.page, rd.y0)
+                penHover && !hoverX.isNaN() -> hoverX to hoverY
+                else -> a
+            }
+            line = a to end
+        } else if (s != null && s.anchor != null) {
+            val (ax, ay) = s.anchor
+            val ex = ax.coerceIn(s.rect.x0, s.rect.x1)
+            val ey = ay.coerceIn(s.rect.y0, s.rect.y1)
+            line = (sx(s.page, ax) to sy(s.page, ay)) to (sx(s.page, ex) to sy(s.page, ey))
+            lineColor = s.color
+        }
+        if (line != null) {
+            linePaint.color = argb(lineColor)
+            linePaint.strokeWidth = 2f
+            linePaint.pathEffect = dash
+            canvas.drawLine(line.first.first, line.first.second, line.second.first, line.second.second, linePaint)
+            dotPaint.color = argb(lineColor)
+            canvas.drawCircle(line.first.first, line.first.second, 5f, dotPaint)
+        }
+        if (s == null || s.page !in visiblePages) return
+        // the comment being typed
+        canvas.drawRect(sx(s.page, s.rect.x0), sy(s.page, s.rect.y0), sx(s.page, s.rect.x1), sy(s.page, s.rect.y1), rectPaint)
+        val lay = s.layout ?: return
+        val lh = lay.fs * LINE_SPACING
+        for (sl in lay.slots) canvas.drawRect(sx(s.page, sl.x0), sy(s.page, sl.y), sx(s.page, sl.x1), sy(s.page, sl.y + lh), slotFill)
+        s.sel()?.let { sel ->
+            for (c in sel) {
+                val (x1, b1) = s.carets[c]
+                val (x2, b2) = s.carets[c + 1]
+                if (abs(b1 - b2) < 0.1 && x2 > x1) {
+                    canvas.drawRect(sx(s.page, x1), sy(s.page, b1 - lay.fs * 0.85), sx(s.page, x2), sy(s.page, b1 + lay.fs * 0.25), selTextFill)
+                }
+            }
+        }
+        drawCommentText(canvas, s.page, lay.lines, lay.marks, lay.fs, s.color, null)
+        if (s.carets.isNotEmpty()) {
+            val (cx, cb) = s.carets[min(s.cur, s.carets.size - 1)]
+            linePaint.color = argb(s.color)
+            linePaint.strokeWidth = max(2f, (0.6 * scale).toFloat())
+            linePaint.pathEffect = null
+            canvas.drawLine(sx(s.page, cx), sy(s.page, cb - lay.fs * 0.8), sx(s.page, cx), sy(s.page, cb + lay.fs * 0.2), linePaint)
+        }
+    }
+
     // ---- links and history -----------------------------------------------------------
 
-    private fun tapLink(x: Float, y: Float) {
-        val d = doc ?: return
+    /** Follow the link under (x, y), if any. */
+    private fun tapLink(x: Float, y: Float): Boolean {
+        val d = doc ?: return false
         val i = pageAt((y + offY) / scale)
-        if (i >= d.pageCount) return
+        if (i >= d.pageCount) return false
         pageRect(i, r)
-        if (!r.contains(x, y)) return
+        if (!r.contains(x, y)) return false
         val b = d.pageBounds[i]
         val px = (x - r.left) / scale + b.left
         val py = (y - r.top) / scale + b.top
@@ -850,14 +1689,15 @@ class PdfView(context: Context) : View(context) {
         val link = d.links(i).firstOrNull {
             px >= it.bounds.left - slop && px <= it.bounds.right + slop &&
                 py >= it.bounds.top - slop && py <= it.bounds.bottom + slop
-        } ?: return
+        } ?: return false
         if (link.uri.startsWith("#") || !com.artifex.mupdf.fitz.Link.isExternal(link.uri)) {
-            val t = d.resolve(link.uri) ?: return
+            val t = d.resolve(link.uri) ?: return true
             pushHistory()
             showPage(t.page, t.y)
         } else {
             listener?.onExternalLink(link.uri)
         }
+        return true
     }
 
     /** Position of the view, independent of the view's size. */
@@ -917,6 +1757,8 @@ class PdfView(context: Context) : View(context) {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (doc == null) return super.onKeyDown(keyCode, event)
+        if (session != null) return sessionKey(keyCode, event) || super.onKeyDown(keyCode, event)
+        if (selectionKey(keyCode)) return true
         val line = height * 0.1f
         val screen = height * 0.9f
         when {

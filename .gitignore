@@ -9,3 +9,4 @@ captures/
 *.keystore
 *.jks
 tools/.venv/
+__pycache__/
