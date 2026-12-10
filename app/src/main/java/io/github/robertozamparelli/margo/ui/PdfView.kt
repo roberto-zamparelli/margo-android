@@ -83,6 +83,8 @@ class PdfView(context: Context) : View(context) {
         renderer = null
         doc = d
         history.clear(); future.clear()
+        contentBoxes.clear()
+        fitMode = null
         notifyHistory()
         currentPage = -1
         if (d != null) {
@@ -150,6 +152,88 @@ class PdfView(context: Context) : View(context) {
         needsFit = false
         clamp()
         settle()
+        fitMode = Fit.WIDTH
+        fitModeScale = scale
+    }
+
+    // ---- double tap: fit width -> fit text width -> whole page -> fit width ------------
+
+    private enum class Fit { WIDTH, TEXT, PAGE }
+
+    private var fitMode: Fit? = null
+    private var fitModeScale = 0f
+    private val contentBoxes = HashMap<Int, RectF?>()
+
+    private fun cycleFit(x: Float, y: Float) {
+        val d = doc ?: return
+        scroller.forceFinished(true)
+        val i = pageAt((y + offY) / scale).coerceAtMost(d.pageCount - 1)
+        // The mode only counts if nothing (pinch, keys) changed the zoom since.
+        val current = fitMode.takeIf { abs(scale - fitModeScale) < fitModeScale * 0.005f }
+        var next = when (current) {
+            Fit.WIDTH -> Fit.TEXT
+            Fit.TEXT -> Fit.PAGE
+            else -> Fit.WIDTH
+        }
+        val b = d.pageBounds[i]
+        val box = if (next == Fit.TEXT) contentBox(i) else null
+        // Not worth a step if the content fills (nearly) the whole page width.
+        if (next == Fit.TEXT && (box == null || box.width() > b.width() * 0.92f)) next = Fit.PAGE
+        val docY = (y + offY) / scale // keep the tapped point at the same height
+        when (next) {
+            Fit.WIDTH -> {
+                scale = fitScale(); offX = 0f; offY = docY * scale - y
+            }
+            Fit.TEXT -> {
+                scale = (width - 2 * MARGIN) / box!!.width()
+                val boxLeftDoc = (maxW - b.width()) / 2 + (box.left - b.left)
+                offX = boxLeftDoc * scale - MARGIN
+                offY = docY * scale - y
+            }
+            Fit.PAGE -> {
+                scale = min((width - 2 * MARGIN) / b.width(), (height - 2 * MARGIN) / b.height())
+                offX = 0f
+                offY = (pageTop[i] + b.height() / 2) * scale - height / 2f
+            }
+        }
+        clamp()
+        settle()
+        fitMode = next
+        fitModeScale = scale
+    }
+
+    /**
+     * Box around everything printed on page [i] (text, figures), in page coordinates,
+     * found by scanning its low-resolution preview for non-white pixels.
+     */
+    private fun contentBox(i: Int): RectF? {
+        if (contentBoxes.containsKey(i)) return contentBoxes[i]
+        val pv = renderer?.preview(i) ?: return null // not rendered yet: try again later
+        val w = pv.width; val h = pv.height
+        val px = IntArray(w * h)
+        pv.getPixels(px, 0, w, 0, 0, w, h)
+        var x0 = w; var y0 = h; var x1 = -1; var y1 = -1
+        for (yy in 0 until h) {
+            val row = yy * w
+            for (xx in 0 until w) {
+                val c = px[row + xx]
+                if ((c shr 16 and 0xff) < 235 || (c shr 8 and 0xff) < 235 || (c and 0xff) < 235) {
+                    if (xx < x0) x0 = xx
+                    if (xx > x1) x1 = xx
+                    if (yy < y0) y0 = yy
+                    if (yy > y1) y1 = yy
+                }
+            }
+        }
+        val b = doc!!.pageBounds[i]
+        val k = b.width() / w
+        val pad = 3f // points of breathing room around the content
+        val box = if (x1 < x0) null else RectF(
+            b.left + x0 * k - pad, b.top + y0 * k - pad,
+            b.left + (x1 + 1) * k + pad, b.top + (y1 + 1) * k + pad,
+        ).apply { intersect(b) }
+        contentBoxes[i] = box
+        return box
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -311,15 +395,7 @@ class PdfView(context: Context) : View(context) {
         }
 
         override fun onDoubleTap(e: MotionEvent): Boolean {
-            scroller.forceFinished(true)
-            if (scale > fitScale() * 1.05f) {
-                val dy = (e.y + offY) / scale
-                scale = fitScale(); offX = 0f; offY = dy * scale - e.y
-                clamp()
-            } else {
-                zoomAbout(fitScale() * 2f, e.x, e.y)
-            }
-            settle()
+            cycleFit(e.x, e.y)
             return true
         }
     })
