@@ -929,18 +929,61 @@ class PdfView(context: Context) : View(context) {
             event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_0 -> fitWidth()
             event.isAltPressed && keyCode == KeyEvent.KEYCODE_DPAD_LEFT -> back()
             event.isAltPressed && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT -> forward()
+            // The Honor keyboard has no Page Down / Page Up keys: Alt+Down / Alt+Up instead.
+            event.isAltPressed && keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> pageStep(1)
+            event.isAltPressed && keyCode == KeyEvent.KEYCODE_DPAD_UP -> pageStep(-1)
             keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> pan(0f, line)
             keyCode == KeyEvent.KEYCODE_DPAD_UP -> pan(0f, -line)
             keyCode == KeyEvent.KEYCODE_DPAD_RIGHT -> pan(line, 0f)
             keyCode == KeyEvent.KEYCODE_DPAD_LEFT -> pan(-line, 0f)
-            keyCode == KeyEvent.KEYCODE_PAGE_DOWN -> pan(0f, screen)
-            keyCode == KeyEvent.KEYCODE_PAGE_UP -> pan(0f, -screen)
-            keyCode == KeyEvent.KEYCODE_SPACE -> pan(0f, if (event.isShiftPressed) -screen else screen)
+            keyCode == KeyEvent.KEYCODE_PAGE_DOWN -> pageStep(1)
+            keyCode == KeyEvent.KEYCODE_PAGE_UP -> pageStep(-1)
+            keyCode == KeyEvent.KEYCODE_SPACE -> pageStep(if (event.isShiftPressed) -1 else 1)
             keyCode == KeyEvent.KEYCODE_MOVE_HOME -> pan(0f, -offY)
             keyCode == KeyEvent.KEYCODE_MOVE_END -> pan(0f, totalH * scale)
             else -> return super.onKeyDown(keyCode, event)
         }
         return true
+    }
+
+    /**
+     * Page Down / Page Up aligned to the pages (port of desktop page_step): a page taller
+     * than the window is shown in steps that end with its bottom edge at the bottom of the
+     * window; the next step starts at the top of the following page. Two half pages are
+     * never shown together.
+     */
+    private fun pageStep(direction: Int) {
+        val d = doc ?: return
+        scroller.forceFinished(true)
+        val h = height.toFloat()
+        val ov = 30f // overlap between steps (pixels)
+        fun top(k: Int) = pageTop[k] * scale
+        // the strip above the first page counts as being at its top
+        val y = max(offY, top(0))
+        fun bottom(k: Int) = (pageTop[k] + d.pageBounds[k].height()) * scale
+        // the page at the top of the window
+        var i = 0
+        for (k in 0 until d.pageCount) if (top(k) <= y + 2) i = k else break
+        val target = if (direction > 0) {
+            when {
+                y < top(i) - 2 -> top(i)                       // in the gap above a page
+                bottom(i) - (y + h) > 2 -> {                    // the page continues below
+                    val rest = bottom(i) - (y + h)
+                    if (rest <= h - ov) bottom(i) - h else y + h - ov
+                }
+                i + 1 < d.pageCount -> top(i + 1)               // page end visible: next page
+                else -> bottom(i) - h + GAP * scale
+            }
+        } else {
+            when {
+                y > top(i) + 2 -> if (y - top(i) <= h - ov) top(i) else y - h + ov // up inside the page
+                i > 0 -> if (bottom(i - 1) - top(i - 1) <= h) top(i - 1) else bottom(i - 1) - h
+                else -> 0f
+            }
+        }
+        offY = target
+        clamp()
+        invalidate()
     }
 
     private fun pan(dx: Float, dy: Float) {
