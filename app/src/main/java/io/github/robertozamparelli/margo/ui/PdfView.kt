@@ -84,6 +84,8 @@ class PdfView(context: Context) : View(context) {
         doc = d
         history.clear(); future.clear()
         contentBoxes.clear()
+        strokes.clear()
+        stroke = null
         fitMode = null
         notifyHistory()
         currentPage = -1
@@ -308,6 +310,7 @@ class PdfView(context: Context) : View(context) {
                 wanted.add(PreviewKey(p)); missing.add(0, PreviewKey(p))
             }
         }
+        drawOverlays(canvas)
         rend.wanted = wanted // publish only when complete: render threads read it
         rend.request(missing)
 
@@ -400,13 +403,186 @@ class PdfView(context: Context) : View(context) {
         }
     })
 
+    // ---- pen and finger ------------------------------------------------------------
+    //
+    // Fingers always move/zoom the page and follow links. The pen does the same when no
+    // tool is active (VIEW); otherwise it uses the tool. Each input device (pen digitiser,
+    // touch screen) sends its own DOWN..UP sequence, so gestures are tracked per device.
+
+    /** The active pen tool. */
+    var tool: Tool = Tool.VIEW
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    private enum class Gesture { NAV, PEN_TOOL, IGNORE }
+
+    private val gestureOf = HashMap<Int, Gesture>() // by device id
+    private var penDown = false
+    private var penHover = false
+    private var lastPenTime = 0L
+    private var hoverX = Float.NaN
+    private var hoverY = Float.NaN
+
+    private fun isPen(e: MotionEvent, i: Int = e.actionIndex): Boolean {
+        val t = e.getToolType(i)
+        return t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER
+    }
+
+    /** A finger touching while the pen is on or near the screen is most likely the palm. */
+    private fun palmSuspect(now: Long) = penDown || penHover || now - lastPenTime < PALM_MS
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (doc == null) return false
-        if (e.actionMasked == MotionEvent.ACTION_DOWN) scroller.forceFinished(true)
+        val pen = isPen(e, 0)
+        if (pen) lastPenTime = e.eventTime
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            scroller.forceFinished(true)
+            val g = when {
+                pen && tool != Tool.VIEW -> Gesture.PEN_TOOL
+                !pen && palmSuspect(e.eventTime) -> Gesture.IGNORE
+                else -> Gesture.NAV
+            }
+            if (pen) {
+                penDown = true
+                penHover = false
+                // Deliver every pen sample as it comes, not batched once per frame.
+                requestUnbufferedDispatch(e)
+                // The pen takes over from a finger gesture already in progress.
+                cancelNav()
+            }
+            gestureOf[e.deviceId] = g
+        }
+        val g = gestureOf[e.deviceId] ?: return true
+        when (g) {
+            Gesture.IGNORE -> {}
+            Gesture.NAV -> navEvent(e)
+            Gesture.PEN_TOOL -> penToolEvent(e)
+        }
+        if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
+            gestureOf.remove(e.deviceId)
+            if (pen) penDown = false
+        }
+        return true
+    }
+
+    private fun navEvent(e: MotionEvent) {
+        // The system marks a touch it has recognised as a palm with FLAG_CANCELED: drop the gesture.
+        if (e.flags and MotionEvent.FLAG_CANCELED != 0 &&
+            (e.actionMasked == MotionEvent.ACTION_POINTER_UP || e.actionMasked == MotionEvent.ACTION_UP)
+        ) {
+            cancelNav()
+            gestureOf[e.deviceId] = Gesture.IGNORE
+            return
+        }
         scaleDetector.onTouchEvent(e)
         if (!scaleDetector.isInProgress || e.actionMasked != MotionEvent.ACTION_MOVE) gestures.onTouchEvent(e)
-        return true
+    }
+
+    private fun cancelNav() {
+        val c = MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        scaleDetector.onTouchEvent(c)
+        gestures.onTouchEvent(c)
+        c.recycle()
+        for ((dev, g) in gestureOf) if (g == Gesture.NAV) gestureOf[dev] = Gesture.IGNORE
+    }
+
+    override fun onHoverEvent(e: MotionEvent): Boolean {
+        if (isPen(e, 0)) {
+            lastPenTime = e.eventTime
+            when (e.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                    penHover = true; hoverX = e.x; hoverY = e.y
+                }
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    penHover = false; hoverX = Float.NaN
+                }
+            }
+            if (tool != Tool.VIEW) invalidate()
+            return true
+        }
+        return super.onHoverEvent(e)
+    }
+
+    // ---- pen tools ---------------------------------------------------------------------
+
+    /** A freehand stroke, in page coordinates (points). Not saved yet (milestone 4). */
+    private class Stroke(val page: Int) {
+        var pts = FloatArray(64)
+        var n = 0
+        fun add(x: Float, y: Float) {
+            if (n + 2 > pts.size) pts = pts.copyOf(pts.size * 2)
+            pts[n++] = x; pts[n++] = y
+        }
+    }
+
+    private val strokes = ArrayList<Stroke>()
+    private var stroke: Stroke? = null
+    private val inkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(217, 26, 26) // desktop's default ink colour (0.85, 0.1, 0.1)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val inkPath = android.graphics.Path()
+    private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 2f; color = Color.argb(0xc0, 0x30, 0x30, 0x30)
+    }
+
+    private fun penToolEvent(e: MotionEvent) {
+        if (tool != Tool.DRAW) return // the other tools come with milestones 4 and 5
+        val d = doc ?: return
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val i = pageAt((e.y + offY) / scale)
+                if (i >= d.pageCount) return
+                pageRect(i, r)
+                stroke = Stroke(i).also { addPoint(it, e.x, e.y) }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val s = stroke ?: return
+                for (h in 0 until e.historySize) addPoint(s, e.getHistoricalX(0, h), e.getHistoricalY(0, h))
+                addPoint(s, e.x, e.y)
+            }
+            MotionEvent.ACTION_UP -> {
+                stroke?.let { addPoint(it, e.x, e.y); strokes.add(it) }
+                stroke = null
+            }
+            MotionEvent.ACTION_CANCEL -> stroke = null
+        }
+        invalidate()
+    }
+
+    private fun addPoint(s: Stroke, x: Float, y: Float) {
+        pageRect(s.page, r)
+        val b = doc!!.pageBounds[s.page]
+        s.add((x - r.left) / scale + b.left, (y - r.top) / scale + b.top)
+    }
+
+    private fun drawStroke(canvas: Canvas, s: Stroke) {
+        pageRect(s.page, r)
+        val b = doc!!.pageBounds[s.page]
+        val p = s.pts
+        inkPath.rewind()
+        inkPath.moveTo(r.left + (p[0] - b.left) * scale, r.top + (p[1] - b.top) * scale)
+        var k = 2
+        while (k < s.n) {
+            inkPath.lineTo(r.left + (p[k] - b.left) * scale, r.top + (p[k + 1] - b.top) * scale)
+            k += 2
+        }
+        if (s.n == 2) inkPath.rLineTo(0.01f, 0f) // a dot
+        canvas.drawPath(inkPath, inkPaint)
+    }
+
+    private fun drawOverlays(canvas: Canvas) {
+        inkPaint.strokeWidth = max(1f, INK_WIDTH * scale)
+        for (s in strokes) drawStroke(canvas, s)
+        stroke?.let { drawStroke(canvas, it) }
+        if (tool != Tool.VIEW && penHover && !hoverX.isNaN()) {
+            canvas.drawCircle(hoverX, hoverY, 6f * resources.displayMetrics.density, cursorPaint)
+        }
     }
 
     override fun computeScroll() {
@@ -549,5 +725,7 @@ class PdfView(context: Context) : View(context) {
     companion object {
         private const val GAP = 8f     // points between pages
         private const val MARGIN = 6f  // pixels left and right at fit width
+        private const val PALM_MS = 250L // finger ignored this long after the pen was near
+        private const val INK_WIDTH = 1f // points, as on the desktop
     }
 }

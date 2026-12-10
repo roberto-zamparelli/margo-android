@@ -6,6 +6,8 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,8 +58,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
+import io.github.robertozamparelli.margo.debug.InputLog
 import io.github.robertozamparelli.margo.pdf.PdfDocument
+import io.github.robertozamparelli.margo.ui.MarkStyle
 import io.github.robertozamparelli.margo.ui.PdfView
+import io.github.robertozamparelli.margo.ui.Tool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,6 +75,8 @@ class MainActivity : ComponentActivity() {
     private var canBack by mutableStateOf(false)
     private var canForward by mutableStateOf(false)
     private var askPage by mutableStateOf(false)
+    private var tool by mutableStateOf(Tool.VIEW)
+    private var markStyle by mutableStateOf(MarkStyle.HIGHLIGHT)
 
     private lateinit var pdfView: PdfView
 
@@ -147,6 +155,56 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Debug builds log every input event (to discover what the Magic-Pencil sends).
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        InputLog.motion("touch", ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        InputLog.motion("generic", ev)
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        InputLog.key(event)
+        return super.dispatchKeyEvent(event)
+    }
+
+    /** As on the desktop: choosing the active tool again goes back to plain viewing. */
+    private fun selectTool(t: Tool, toggle: Boolean = true) {
+        tool = if (toggle && t == tool) Tool.VIEW else t
+        pdfView.tool = tool
+    }
+
+    // Keys the page view did not use: the desktop's tool shortcuts.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (pdf != null && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_S -> selectTool(Tool.SELECT, toggle = false)
+                KeyEvent.KEYCODE_C -> selectTool(Tool.COMMENT, toggle = false)
+                KeyEvent.KEYCODE_D -> selectTool(Tool.DRAW, toggle = false)
+                KeyEvent.KEYCODE_V, KeyEvent.KEYCODE_ESCAPE -> selectTool(Tool.VIEW, toggle = false)
+                else -> {
+                    val style = MarkStyle.entries.firstOrNull { KeyEvent.keyCodeFromString("KEYCODE_${it.key}") == keyCode }
+                        ?: return super.onKeyDown(keyCode, event)
+                    markStyle = style
+                    selectTool(Tool.MARK, toggle = false)
+                }
+            }
+            return true
+        }
+        if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_G) {
+            askPage = true
+            return true
+        }
+        if (event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_O) {
+            openDocument.launch(arrayOf("application/pdf"))
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
     override fun onDestroy() {
@@ -160,6 +218,7 @@ class MainActivity : ComponentActivity() {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                 Toolbar()
+                if (pdf != null && tool != Tool.VIEW) HintRow()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     // Always in the composition, so the view (and its caches) is never recreated.
                     AndroidView(factory = { pdfView }, modifier = Modifier.fillMaxSize())
@@ -208,10 +267,40 @@ class MainActivity : ComponentActivity() {
                 style = MaterialTheme.typography.titleSmall,
             )
             if (d != null) {
+                for (t in listOf(Tool.SELECT, Tool.COMMENT, Tool.MARK, Tool.DRAW)) {
+                    val on = t == tool
+                    TextButton(
+                        onClick = { selectTool(t) },
+                        colors = if (on) ButtonDefaults.textButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ) else ButtonDefaults.textButtonColors(),
+                    ) { Text(t.label) }
+                }
+                Spacer(Modifier.width(16.dp))
                 TextButton(onClick = { askPage = true }) { Text("${page + 1} / ${d.pageCount}") }
                 TextButton(onClick = { pdfView.fitWidth() }) { Text("Fit width") }
             }
         }
+    }
+
+    /** Second row, as on the desktop: what the active tool does. */
+    @Composable
+    private fun HintRow() {
+        val pending = when (tool) {
+            Tool.DRAW -> "  (test only: strokes are not saved yet)"
+            Tool.VIEW -> ""
+            else -> "  (not available yet)"
+        }
+        val text = if (tool == Tool.MARK) "${markStyle.label}: ${tool.hint}" else tool.hint
+        Text(
+            text + pending,
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 
     @Composable
