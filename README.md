@@ -8,7 +8,8 @@ stays editable in desktop Margo, and vice versa: comments written into the white
 the page, anchored comments with leader arrows, marks and freehand drawing, all stored as
 standard PDF annotations in the same format as the desktop app.
 
-**Status:** early development (milestone 1: empty app skeleton). Not usable yet.
+**Status:** early development. Milestone 2 (viewer: open, smooth scrolling, pinch zoom,
+fit width, page indicator, links with back/forward) is done; annotating is not there yet.
 
 ## Building
 
