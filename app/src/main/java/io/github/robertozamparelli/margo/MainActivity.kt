@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -114,6 +115,13 @@ class MainActivity : ComponentActivity() {
     private var presentation by mutableStateOf<io.github.robertozamparelli.margo.ui.PresentationView?>(null)
     private var dark by mutableStateOf(false)
     private var textSelected by mutableStateOf(false)
+
+    /** The open documents (as the desktop's several views); [pdf] is the one on screen. */
+    private class OpenDoc(val pdf: PdfDocument, var state: io.github.robertozamparelli.margo.ui.PdfView.ViewState? = null)
+    private val docs = androidx.compose.runtime.mutableStateListOf<OpenDoc>()
+    private var docsMenu by mutableStateOf(false)
+    private var recentOpen by mutableStateOf(false)
+    private var recent by mutableStateOf<List<Pair<Uri, String>>>(emptyList())
     private var selectRect by mutableStateOf(false)
     private var confirm by mutableStateOf<Triple<String, String, () -> Unit>?>(null)
 
@@ -229,6 +237,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         if (pdf?.dirty == true || typing) save(auto = true)
+        // the other open documents too
+        val others = docs.map { it.pdf }.filter { it !== pdf && it.dirty && it.editable }
+        if (others.isNotEmpty()) lifecycleScope.launch {
+            saving?.join()
+            for (d in others) withContext(Dispatchers.IO) { runCatching { d.save(this@MainActivity) } }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -300,6 +314,7 @@ class MainActivity : ComponentActivity() {
         dark = getSharedPreferences("margo", MODE_PRIVATE).getBoolean("dark", false)
         pdfView.dark = dark
         barStyle()
+        loadRecent()
         setContent {
             MaterialTheme(colorScheme = if (dark) androidx.compose.material3.darkColorScheme() else androidx.compose.material3.lightColorScheme()) {
                 Screen()
@@ -317,29 +332,97 @@ class MainActivity : ComponentActivity() {
         if (intent?.action == Intent.ACTION_VIEW) intent.data?.let { open(it) }
     }
 
+    /** Open a PDF in its own view, or switch to it if it is already open (as the desktop). */
     private fun open(uri: Uri, goTo: Int = 0) {
+        docs.firstOrNull { it.pdf.uri == uri }?.let { od ->
+            switchTo(od)
+            if (goTo > 0) pdfView.goToPage(goTo)
+            return
+        }
         loading = true
         lifecycleScope.launch {
-            saving?.join()
-            if (pdf?.dirty == true) save(auto = true)?.join() // as when leaving the app
             val result = withContext(Dispatchers.IO) { runCatching { PdfDocument.open(this@MainActivity, uri) } }
             loading = false
             result.onSuccess { d ->
-                val old = pdf
-                pdf = d
-                page = 0
-                if (findOpen) closeFind()
-                comments = emptyList(); pickComment(null)
-                pdfView.setDocument(d)
-                syncPen()
-                refreshEditState()
+                val od = OpenDoc(d)
+                docs.add(od)
+                switchTo(od)
                 if (goTo > 0) pdfView.goToPage(goTo)
-                status = null
-                old?.close()
+                addRecent(uri, d.name)
             }.onFailure { e ->
                 toast("Cannot open the PDF: ${e.message ?: e.javaClass.simpleName}")
             }
         }
+    }
+
+    /** Show [od], keeping where the current document was being read. */
+    private fun switchTo(od: OpenDoc?) {
+        val cur = docs.firstOrNull { it.pdf === pdf }
+        if (cur === od && od != null) return
+        pdfView.commitSession()
+        if (cur != null) cur.state = pdfView.viewState()
+        if (findOpen) closeFind()
+        comments = emptyList(); pickComment(null)
+        textSelected = false
+        selection = null
+        typing = false
+        pdf = od?.pdf
+        page = 0
+        pdfView.setDocument(od?.pdf, od?.state)
+        syncPen()
+        refreshEditState()
+        status = null
+    }
+
+    private fun cycleDocument(step: Int) {
+        if (docs.size < 2) return
+        val i = docs.indexOfFirst { it.pdf === pdf }
+        switchTo(docs[(i + step + docs.size) % docs.size])
+    }
+
+    /** Close the document on screen (saved first, as when leaving the app). */
+    private fun closeDocument() {
+        val d = pdf ?: return
+        lifecycleScope.launch {
+            pdfView.commitSession()
+            if (d.dirty && d.editable) {
+                save(auto = true)?.join()
+                if (d.dirty) { // saving failed: keep it open
+                    toast("Not closed: the changes could not be saved (use Save as).")
+                    return@launch
+                }
+            }
+            saving?.join()
+            val i = docs.indexOfFirst { it.pdf === d }
+            val others = docs.filter { it.pdf !== d }
+            switchTo(others.getOrNull(minOf(i, others.size - 1)))
+            docs.removeAll { it.pdf === d }
+            d.close()
+        }
+    }
+
+    // ---- recent files (as the desktop's Open Recent: the last 12) -----------------------
+
+    private fun loadRecent() {
+        val prefs = getSharedPreferences("margo", MODE_PRIVATE)
+        val arr = org.json.JSONArray(prefs.getString("recent", "[]"))
+        val allowed = contentResolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri }.toSet()
+        recent = (0 until arr.length()).map { arr.getJSONObject(it) }
+            .map { Uri.parse(it.getString("uri")) to it.getString("name") }
+            .filter { it.first in allowed } // only files Margo may still open
+    }
+
+    private fun addRecent(uri: Uri, name: String) {
+        loadRecent()
+        val list = (listOf(uri to name) + recent.filter { it.first != uri }).take(12)
+        saveRecent(list)
+    }
+
+    private fun saveRecent(list: List<Pair<Uri, String>>) {
+        val arr = org.json.JSONArray()
+        for ((u, n) in list) arr.put(org.json.JSONObject().put("uri", u.toString()).put("name", n))
+        getSharedPreferences("margo", MODE_PRIVATE).edit().putString("recent", arr.toString()).apply()
+        recent = list
     }
 
     // Debug builds log every input event (to discover what the Magic-Pencil sends).
@@ -355,6 +438,11 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         InputLog.key(event)
+        // Ctrl+Tab: before the views, which use Tab to move the focus
+        if (event.keyCode == KeyEvent.KEYCODE_TAB && event.isCtrlPressed && presentation == null) {
+            if (event.action == KeyEvent.ACTION_DOWN) cycleDocument(if (event.isShiftPressed) -1 else 1)
+            return true
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -409,6 +497,14 @@ class MainActivity : ComponentActivity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (pdf != null && keyCode == KeyEvent.KEYCODE_F5) {
             present()
+            return true
+        }
+        if (event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_W) {
+            closeDocument()
+            return true
+        }
+        if (event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_O) {
+            openDocument.launch(arrayOf("application/pdf"))
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_F1) {
@@ -766,7 +862,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         pdfView.setDocument(null)
-        pdf?.close()
+        for (od in docs) od.pdf.close()
     }
 
     @Composable
@@ -791,6 +887,11 @@ class MainActivity : ComponentActivity() {
                             Button(onClick = { openDocument.launch(arrayOf("application/pdf")) }) {
                                 Text("Open a PDF")
                             }
+                            if (recent.isNotEmpty()) {
+                                Spacer(Modifier.height(32.dp))
+                                Text("Recent", style = MaterialTheme.typography.titleSmall)
+                                Box(Modifier.width(420.dp).heightIn(max = 400.dp)) { RecentList { open(it) } }
+                            }
                         }
                     }
                     if (loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
@@ -801,6 +902,7 @@ class MainActivity : ComponentActivity() {
             }
             if (askPage) GoToPageDialog()
             if (aboutOpen) AboutDialog()
+            if (recentOpen) RecentDialog()
             if (helpOpen) HelpDialog()
             confirm?.let { (title, msg, yes) ->
                 AlertDialog(
@@ -836,6 +938,7 @@ class MainActivity : ComponentActivity() {
                 onClick = { menuOpen = false; action() },
             )
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            item("Open recent\u2026", "") { loadRecent(); recentOpen = true }
             item("Save as\u2026", "Ctrl+Shift+S", enabled = d?.editable == true) { saveAs() }
             item("Presentation", "F5", enabled = d != null) { present() }
             item(if (dark) "\u2713 Dark mode" else "Dark mode", "") { toggleDark() }
@@ -843,6 +946,38 @@ class MainActivity : ComponentActivity() {
             item("Quick reference", "F1") { helpOpen = true }
             item("About Margo", "") { aboutOpen = true }
         }
+    }
+
+    @Composable
+    private fun RecentList(onPick: (Uri) -> Unit) {
+        if (recent.isEmpty()) {
+            Text("(none)", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            return
+        }
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            for ((u, n) in recent) {
+                Text(
+                    n,
+                    Modifier.fillMaxWidth().clickable { onPick(u) }.padding(vertical = 10.dp, horizontal = 4.dp),
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun RecentDialog() {
+        AlertDialog(
+            onDismissRequest = { recentOpen = false },
+            title = { Text("Open recent") },
+            text = { RecentList { u -> recentOpen = false; open(u) } },
+            confirmButton = { TextButton(onClick = { recentOpen = false }) { Text("Close") } },
+            dismissButton = {
+                if (recent.isNotEmpty()) TextButton(onClick = { saveRecent(emptyList()) }) { Text("Clear list") }
+            },
+        )
     }
 
     @Composable
@@ -917,13 +1052,42 @@ class MainActivity : ComponentActivity() {
                 Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Forward")
             }
             Spacer(Modifier.width(8.dp))
-            Text(
-                (d?.name ?: "") + if (dirty) " *" else "",
-                Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.titleSmall,
-            )
+            // The title: tap for the open documents (the desktop's Window menu) and Close.
+            Box(Modifier.weight(1f)) {
+                Text(
+                    (d?.name ?: "") + (if (dirty) " *" else "") +
+                        (if (docs.size >= 2) "   \u25BE ${docs.size} open" else if (d != null) "  \u25BE" else ""),
+                    Modifier.clickable(enabled = d != null) { docsMenu = true }.padding(vertical = 8.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                DropdownMenu(expanded = docsMenu, onDismissRequest = { docsMenu = false }) {
+                    for (od in docs) {
+                        val cur = od.pdf === d
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    (if (cur) "\u2713 " else "    ") + od.pdf.name + if (od.pdf.dirty) " *" else "",
+                                    fontWeight = if (cur) androidx.compose.ui.text.font.FontWeight.Bold else null,
+                                )
+                            },
+                            onClick = { docsMenu = false; switchTo(od) },
+                        )
+                    }
+                    if (docs.size >= 2) DropdownMenuItem(
+                        text = { Text("Next document") },
+                        trailingIcon = { Text("Ctrl+Tab", style = MaterialTheme.typography.bodySmall) },
+                        onClick = { docsMenu = false; cycleDocument(1) },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("Close") },
+                        trailingIcon = { Text("Ctrl+W", style = MaterialTheme.typography.bodySmall) },
+                        onClick = { docsMenu = false; closeDocument() },
+                    )
+                }
+            }
             if (d != null) {
                 for (t in listOf(Tool.SELECT, Tool.COMMENT, Tool.MARK, Tool.DRAW)) {
                     val on = t == tool
@@ -1097,13 +1261,19 @@ Tools (keys with the keyboard attached)
   H highlight  U underline  X strike out  W wavy underline
   1-6 colour (comments: 1 red, 2 black, 3 blue)
 
+Select
+  Text: drag the pen over the text.  Rectangle: only the text inside it
+  (rows; cells separated by tabs).  Then Copy (Ctrl+C), Find, or a mark.
+
 Comments
   Drag a rectangle with the pen and type. Tap a word first for an arrow.
   Enter = new paragraph, Ctrl+Enter or Done = finish.
   Tap a comment to select it; drag it to move it; tap it again to edit.
   Accent key twice, then a vowel: acute accent (é).
 
-Document
+Documents
+  Ctrl+O open    Ctrl+W close    Ctrl+Tab next open document
+  Tap the title: the open documents.  Menu: Open recent.
   Ctrl+S save (also automatic when you leave Margo)
   Ctrl+Shift+S save as     Ctrl+Z undo
   Ctrl+F find (Enter / F3 next, Shift+Enter previous)

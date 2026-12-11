@@ -148,7 +148,7 @@ class PdfView(context: Context) : View(context) {
 
     // ---- document and layout -------------------------------------------------------
 
-    fun setDocument(d: PdfDocument?) {
+    fun setDocument(d: PdfDocument?, state: ViewState? = null) {
         renderer?.shutdown()
         renderer = null
         doc = d
@@ -180,6 +180,13 @@ class PdfView(context: Context) : View(context) {
             offX = 0f; offY = 0f
             needsFit = true
             if (width > 0) fitWidth()
+            if (state != null && width > 0) {
+                needsFit = false
+                restore(state.pos)
+                history.addAll(state.history)
+                future.addAll(state.future)
+                notifyHistory()
+            }
             requestFocus()
         }
         invalidate()
@@ -2033,7 +2040,12 @@ class PdfView(context: Context) : View(context) {
     }
 
     /** Position of the view, independent of the view's size. */
-    private data class Pos(val x: Float, val y: Float, val zoom: Float)
+    data class Pos(val x: Float, val y: Float, val zoom: Float)
+
+    /** Where a document was being read (position and back/forward history), to come back to it. */
+    class ViewState(val pos: Pos, val history: List<Pos>, val future: List<Pos>)
+
+    fun viewState(): ViewState? = if (doc == null || width == 0) null else ViewState(pos(), ArrayList(history), ArrayList(future))
 
     private fun pos() = Pos(offX / scale, offY / scale, scale / fitScale())
 
