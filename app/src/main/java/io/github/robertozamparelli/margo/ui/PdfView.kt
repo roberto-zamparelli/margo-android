@@ -63,6 +63,9 @@ class PdfView(context: Context) : View(context) {
 
         /** The pen was held still on empty space (the desktop's right-click). */
         fun onPenLongPress()
+
+        /** Text was selected ([summary] for the status line) or the selection cleared (null). */
+        fun onTextSelection(summary: String?)
     }
 
     var listener: Listener? = null
@@ -553,6 +556,7 @@ class PdfView(context: Context) : View(context) {
     var tool: Tool = Tool.VIEW
         set(value) {
             commitSession() // as on the desktop, changing tool finishes the comment
+            clearTextSel()
             clearSelection()
             pendingAnchor = null
             field = value
@@ -781,6 +785,7 @@ class PdfView(context: Context) : View(context) {
             session != null || cdrag != null || tool == Tool.COMMENT || tool == Tool.VIEW -> commentEvent(e)
             tool == Tool.DRAW -> drawEvent(e)
             tool == Tool.MARK -> markEvent(e)
+            tool == Tool.SELECT -> selectEvent(e)
         }
         invalidate()
     }
@@ -838,6 +843,144 @@ class PdfView(context: Context) : View(context) {
                 removeCallbacks(hold)
                 stroke = null
             }
+        }
+    }
+
+    // ---- Select tool: text in reading order, or the text inside a rectangle (tables) ----
+
+    /** Select by rectangle (only the text inside it, by rows and cells) instead of text flow. */
+    var selectRect = false
+        set(value) {
+            field = value
+            clearTextSel()
+        }
+
+    private class TextSel(val page: Int, val rects: List<RectF>, val text: String)
+    private var textSel: TextSel? = null
+    private var selDrag: MarkDrag? = null
+    private var selRectDrag: FloatArray? = null // page, x0, y0, x1, y1 (page coordinates)
+    private var selRectRows: List<RectF> = emptyList()
+
+    val hasTextSelection get() = textSel != null
+    val selectedText get() = textSel?.text
+
+    fun clearTextSel() {
+        if (textSel == null && selDrag == null && selRectDrag == null) return
+        textSel = null
+        selDrag = null
+        selRectDrag = null
+        listener?.onTextSelection(null)
+        invalidate()
+    }
+
+    /** Mark the selected text with [style] in colour [rgb] (the desktop's selection menu). */
+    fun markSelection(style: MarkStyle, rgb: FloatArray) {
+        val t = textSel ?: return
+        val d = doc ?: return
+        if (!d.editable) return listener?.onStatus("This document cannot be annotated.") ?: Unit
+        clearTextSel()
+        if (d.addMarkup(t.page, style, t.rects, rgb)) {
+            renderer?.pageChanged(t.page)
+            listener?.onEdited()
+        }
+        invalidate()
+    }
+
+    private fun selectEvent(e: MotionEvent) {
+        val d = doc!!
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                clearTextSel()
+                val i = pageAt((e.y + offY) / scale)
+                if (i >= d.pageCount) return
+                val text = d.pageText(i)
+                if (text == null || text.size == 0) {
+                    listener?.onStatus("No text on this page.")
+                    return
+                }
+                toPage(i, e.x, e.y, pt)
+                if (selectRect) {
+                    selRectDrag = floatArrayOf(i.toFloat(), pt[0], pt[1], pt[0], pt[1])
+                    selRectRows = emptyList()
+                    return
+                }
+                if (!text.onText(pt[0], pt[1], max(2f, 10f / scale))) {
+                    listener?.onStatus("Start the stroke on the text.")
+                    return
+                }
+                listener?.onStatus(null)
+                val n = text.nearest(pt[0], pt[1])
+                selDrag = MarkDrag(i, text, n, n, text.lineRects(n, n))
+            }
+            MotionEvent.ACTION_MOVE -> {
+                selDrag?.let { m ->
+                    toPage(m.page, e.x, e.y, pt)
+                    val j = m.text.nearest(pt[0], pt[1])
+                    if (j != m.j) {
+                        m.j = j
+                        m.rects = m.text.lineRects(m.i, j)
+                    }
+                }
+                selRectDrag?.let { r ->
+                    val pg = r[0].toInt()
+                    toPage(pg, e.x, e.y, pt)
+                    r[3] = pt[0]; r[4] = pt[1]
+                    selRectRows = d.pageText(pg)?.rectSelect(rectOf(r))?.second ?: emptyList()
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                selDrag?.let { m ->
+                    selDrag = null
+                    if (m.rects.isNotEmpty()) {
+                        val t = m.text.text(m.i, m.j)
+                        if (t.isNotEmpty()) {
+                            textSel = TextSel(m.page, m.rects, t)
+                            listener?.onTextSelection("Selected. Ctrl+C or Copy copies it.")
+                        }
+                    }
+                }
+                selRectDrag?.let { r ->
+                    selRectDrag = null
+                    val pg = r[0].toInt()
+                    val (t, rows) = d.pageText(pg)?.rectSelect(rectOf(r)) ?: ("" to emptyList())
+                    if (t.isNotEmpty()) {
+                        textSel = TextSel(pg, rows, t)
+                        val n = t.count { it == '\n' } + 1
+                        listener?.onTextSelection("Selected $n row${if (n == 1) "" else "s"}. Copy puts cells separated by tabs.")
+                    } else {
+                        listener?.onStatus("No text inside the rectangle.")
+                    }
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                selDrag = null
+                selRectDrag = null
+            }
+        }
+    }
+
+    private fun rectOf(r: FloatArray) = RectF(min(r[1], r[3]), min(r[2], r[4]), max(r[1], r[3]), max(r[2], r[4]))
+
+    private fun drawTextSelection(canvas: Canvas) {
+        fun fill(pg: Int, rects: List<RectF>) {
+            if (pg !in visiblePages) return
+            for (rc in rects) {
+                canvas.drawRect(
+                    sx(pg, rc.left.toDouble()), sy(pg, rc.top.toDouble()),
+                    sx(pg, rc.right.toDouble()), sy(pg, rc.bottom.toDouble()), selTextFill,
+                )
+            }
+        }
+        textSel?.let { fill(it.page, it.rects) }
+        selDrag?.let { fill(it.page, it.rects) }
+        selRectDrag?.let { r ->
+            val pg = r[0].toInt()
+            fill(pg, selRectRows)
+            val rr = rectOf(r)
+            canvas.drawRect(
+                sx(pg, rr.left.toDouble()), sy(pg, rr.top.toDouble()),
+                sx(pg, rr.right.toDouble()), sy(pg, rr.bottom.toDouble()), selPaint,
+            )
         }
     }
 
@@ -1026,6 +1169,7 @@ class PdfView(context: Context) : View(context) {
         if (ghosts.isNotEmpty()) postInvalidateOnAnimation()
         stroke?.let { drawStroke(canvas, it) }
         mark?.let { drawMark(canvas, it, markStyle, markRgb) }
+        drawTextSelection(canvas)
         drawCommentOverlays(canvas)
         if (tool != Tool.VIEW && penHover && !hoverX.isNaN()) {
             canvas.drawCircle(hoverX, hoverY, 6f * resources.displayMetrics.density, cursorPaint)
@@ -1180,6 +1324,7 @@ class PdfView(context: Context) : View(context) {
             }
             return
         }
+        if (textSel != null) return clearTextSel() // a tap elsewhere drops the text selection
         if (tapLink(x, y)) return
         val pg = pagePoint(x, y)
         if (pg < 0) return clearSelection()

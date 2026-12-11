@@ -17,16 +17,20 @@ class PageText(st: StructuredText) {
     private val line: IntArray
     /** Unicode code point of each character. */
     private val code: IntArray
+    /** Block of each character (lines of different blocks are joined with a newline). */
+    private val block: IntArray
     val size: Int
 
     init {
         val b = ArrayList<Float>()
         val l = ArrayList<Int>()
         val c = ArrayList<Int>()
+        val bl = ArrayList<Int>()
         var lineNo = 0
-        for (block in st.blocks ?: emptyArray()) {
+        for ((bn, block) in (st.blocks ?: emptyArray()).withIndex()) {
             for (tl in block.lines ?: emptyArray()) {
                 for (ch in tl.chars ?: emptyArray()) {
+                    bl.add(bn)
                     val q = ch.quad
                     b.add(min(q.ul_x, q.ll_x)); b.add(min(q.ul_y, q.ur_y))
                     b.add(max(q.ur_x, q.lr_x)); b.add(max(q.ll_y, q.lr_y))
@@ -39,6 +43,7 @@ class PageText(st: StructuredText) {
         box = b.toFloatArray()
         line = l.toIntArray()
         code = c.toIntArray()
+        block = bl.toIntArray()
         size = line.size
     }
 
@@ -122,5 +127,81 @@ class PageText(st: StructuredText) {
             out[line[n]]?.union(r) ?: run { out[line[n]] = r }
         }
         return out.values.filter { it.width() > 0 }
+    }
+
+    private fun str(n: Int) = String(Character.toChars(code[n]))
+
+    /** The text of characters i..j, joining lines (and undoing hyphenation): desktop PageText.text. */
+    fun text(i: Int, j: Int): String {
+        val a = min(i, j)
+        val b = max(i, j)
+        val out = StringBuilder()
+        for (n in a..b) {
+            if (n > a && line[n] != line[n - 1]) {
+                if (block[n] != block[n - 1]) out.append('\n')
+                else if (out.isNotEmpty() && out.last() == '-' && Character.isLowerCase(code[n])) out.setLength(out.length - 1)
+                else if (out.isNotEmpty() && !out.last().isWhitespace()) out.append(' ')
+            }
+            out.append(str(n))
+        }
+        return out.toString().trim()
+    }
+
+    /**
+     * Characters whose centre lies inside [rect], arranged in rows: returns the text and the
+     * row rectangles. Cells far apart in a row are separated by a tab, so a table pasted into
+     * a spreadsheet keeps its columns. Port of desktop PageText.rect_select.
+     */
+    fun rectSelect(rect: RectF): Pair<String, List<RectF>> {
+        fun cx(n: Int) = (box[n * 4] + box[n * 4 + 2]) / 2
+        fun cy(n: Int) = (box[n * 4 + 1] + box[n * 4 + 3]) / 2
+        fun h(n: Int) = max(1f, box[n * 4 + 3] - box[n * 4 + 1])
+        val idx = (0 until size).filter { cx(it) >= rect.left && cx(it) <= rect.right && cy(it) >= rect.top && cy(it) <= rect.bottom }
+            .sortedBy { cy(it) } // stable
+        if (idx.isEmpty()) return "" to emptyList()
+        val rows = ArrayList<List<Int>>()
+        var cur = ArrayList<Int>()
+        var curY = 0f
+        for (n in idx) {
+            if (cur.isNotEmpty() && kotlin.math.abs(cy(n) - curY) > 0.5f * h(n)) {
+                rows.add(cur); cur = ArrayList()
+            }
+            if (cur.isEmpty()) curY = cy(n)
+            cur.add(n)
+        }
+        rows.add(cur)
+        val lines = ArrayList<String>()
+        val rects = ArrayList<RectF>()
+        for (row0 in rows) {
+            val row = row0.sortedBy { box[it * 4] }
+            val out = StringBuilder()
+            var prev = -1
+            var seg: RectF? = null
+            for (n in row) {
+                val ws = Character.isWhitespace(code[n]) || Character.isSpaceChar(code[n])
+                if (prev >= 0) {
+                    val gap = box[n * 4] - box[prev * 4 + 2]
+                    if (gap > max(2f, 0.9f * h(n))) { // a different cell
+                        out.append('\t')
+                        seg?.let { rects.add(it) }
+                        seg = null
+                    } else if (gap > 0.12f * h(n) && out.isNotEmpty() && !out.last().isWhitespace() && !ws) {
+                        out.append(' ')
+                    }
+                }
+                if (ws && (out.isEmpty() || out.last().isWhitespace())) {
+                    prev = n
+                    continue
+                }
+                out.append(str(n))
+                val r = RectF(box[n * 4], box[n * 4 + 1], box[n * 4 + 2], box[n * 4 + 3])
+                seg = seg?.apply { union(r) } ?: r
+                prev = n
+            }
+            seg?.let { rects.add(it) }
+            val l = out.toString().replace(Regex("[ ]*\t[ \t]*"), "\t").trim()
+            if (l.isNotEmpty()) lines.add(l)
+        }
+        return lines.joinToString("\n") to rects.filter { it.width() > 0 }
     }
 }

@@ -113,6 +113,8 @@ class MainActivity : ComponentActivity() {
     private var helpOpen by mutableStateOf(false)
     private var presentation by mutableStateOf<io.github.robertozamparelli.margo.ui.PresentationView?>(null)
     private var dark by mutableStateOf(false)
+    private var textSelected by mutableStateOf(false)
+    private var selectRect by mutableStateOf(false)
     private var confirm by mutableStateOf<Triple<String, String, () -> Unit>?>(null)
 
     // Text search (desktop: the find bar at the bottom)
@@ -255,6 +257,11 @@ class MainActivity : ComponentActivity() {
                 override fun onSelectionChanged(kind: String?) {
                     selection = kind
                     if (kind == "comment") syncCommentColor()
+                }
+
+                override fun onTextSelection(summary: String?) {
+                    textSelected = summary != null
+                    status = summary
                 }
 
                 override fun onPenLongPress() {
@@ -433,6 +440,10 @@ class MainActivity : ComponentActivity() {
             }
             return true
         }
+        if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_C && pdfView.hasTextSelection) {
+            copySelection()
+            return true
+        }
         if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Z) {
             undo()
             return true
@@ -590,6 +601,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Find the selected text (its first line), as the desktop's Find does with a selection. */
+    private fun findSelection() {
+        val t = pdfView.selectedText ?: return
+        val q = t.lineSequence().first().take(80)
+        findField = androidx.compose.ui.text.input.TextFieldValue(q)
+        if (!findOpen) openFind()
+        findStep(1)
+    }
+
     private fun openFind() {
         findOpen = true
         findField = findField.copy(selection = androidx.compose.ui.text.TextRange(0, findField.text.length))
@@ -727,6 +747,13 @@ class MainActivity : ComponentActivity() {
         val t = android.graphics.Color.TRANSPARENT
         val st = if (dark) androidx.activity.SystemBarStyle.dark(t) else androidx.activity.SystemBarStyle.light(t, t)
         enableEdgeToEdge(st, st)
+    }
+
+    private fun copySelection() {
+        val t = pdfView.selectedText ?: return
+        val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("Margo", t))
+        status = "Copied."
     }
 
     private fun toggleDark() {
@@ -939,6 +966,34 @@ class MainActivity : ComponentActivity() {
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (tool == Tool.SELECT) {
+                // the desktop's selection modes, then (with a selection) its right-click menu
+                for ((label, rect) in listOf("Text" to false, "Rectangle" to true)) {
+                    TextButton(
+                        onClick = { selectRect = rect; pdfView.selectRect = rect },
+                        contentPadding = small,
+                        colors = if (selectRect == rect) ButtonDefaults.textButtonColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        ) else ButtonDefaults.textButtonColors(),
+                    ) { Text(label, style = MaterialTheme.typography.bodySmall) }
+                }
+                if (textSelected) {
+                    Spacer(Modifier.width(12.dp))
+                    TextButton(onClick = { copySelection() }, contentPadding = small) {
+                        Text("Copy", style = MaterialTheme.typography.bodySmall)
+                    }
+                    TextButton(onClick = { findSelection() }, contentPadding = small) {
+                        Text("Find", style = MaterialTheme.typography.bodySmall)
+                    }
+                    for (st in MarkStyle.entries) {
+                        val (name, rgb) = Style.HIGHLIGHT_COLORS[colors[st.name]!!]
+                        TextButton(onClick = { pdfView.markSelection(st, rgb) }, contentPadding = small) {
+                            Text("${st.label} ($name)", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+            }
             if (tool == Tool.MARK) {
                 for (st in MarkStyle.entries) {
                     val on = st == markStyle
@@ -991,7 +1046,7 @@ class MainActivity : ComponentActivity() {
             if (typing) TextButton(onClick = { pdfView.commitSession() }, contentPadding = small) { Text("Done") }
             if (selection == "comment" && !typing) TextButton(onClick = { pdfView.editSelected() }, contentPadding = small) { Text("Edit") }
             if (selection != null && !typing) TextButton(onClick = { pdfView.deleteSelected() }, contentPadding = small) { Text("Delete") }
-            val pending = if (tool == Tool.SELECT) "  (not available yet)" else ""
+            val pending = ""
             val hint = status ?: (tool.hint + pending)
             Text(
                 hint,

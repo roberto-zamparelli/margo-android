@@ -6,7 +6,7 @@ enum class Tool(val label: String, val hint: String) {
     VIEW("View", ""),
     SELECT(
         "Select",
-        "Drag over text with the pen to select it.",
+        "Drag over text with the pen to select it · Rectangle: only the text inside it (table columns)",
     ),
     COMMENT(
         "Comment",

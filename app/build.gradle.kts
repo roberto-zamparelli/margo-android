@@ -28,6 +28,9 @@ android {
         }
     }
     buildTypes {
+        // With the key at hand, debug builds are signed with it too, so that they install
+        // over the released app on the tablet (and vice versa).
+        debug { if (keystore != null) signingConfig = signingConfigs.getByName("release") }
         release {
             // R8 shrinks the code from ~20 MB to a few MB; MuPDF is kept (proguard-rules.pro)
             isMinifyEnabled = true
