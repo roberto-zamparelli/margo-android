@@ -770,10 +770,10 @@ class PdfDocument private constructor(
             }
         } catch (e: SecurityException) {
             tmp.delete()
-            throw SaveException("Margo may not write into this file.", noPermission = true)
+            throw SaveException("Margo may not write into this file (${e.message}).", noPermission = true)
         } catch (e: java.io.FileNotFoundException) {
             tmp.delete()
-            throw SaveException("Margo may not write into this file.", noPermission = true)
+            throw SaveException("Margo may not write into this file (${e.message}).", noPermission = true)
         }
         tmp.delete()
         savedSteps = undoSteps.size
@@ -813,12 +813,16 @@ class PdfDocument private constructor(
      * for random access (the caller then rewrites it whole); throws if writing failed.
      */
     private fun appendTail(context: Context, tmp: File, origLen: Long): Boolean {
+        // Some providers (Google Drive) open files only whole, for reading or for writing:
+        // for them "rw" fails and the file is rewritten whole instead.
         val out = try {
             context.contentResolver.openFileDescriptor(uri, "rw")
         } catch (e: IllegalArgumentException) {
             null // mode not supported
         } catch (e: UnsupportedOperationException) {
             null
+        } catch (e: java.io.FileNotFoundException) {
+            null // also what Drive throws for an unsupported mode
         } ?: return false
         out.use { fd ->
             java.io.FileOutputStream(fd.fileDescriptor).channel.use { ch ->
@@ -844,10 +848,24 @@ class PdfDocument private constructor(
 
     /** Replace the file's content with [tmp]. If this fails the copy is kept in the cache. */
     private fun writeWhole(context: Context, tmp: File) {
-        try {
-            (context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("cannot write")).use { out ->
-                tmp.inputStream().use { it.copyTo(out) }
+        val cr = context.contentResolver
+        // Opening: failures mean "may not write here" (the caller offers Save as).
+        val stream = try {
+            cr.openOutputStream(uri, "wt")
+        } catch (e: Exception) {
+            if (e is SecurityException) throw e
+            // "wt" unsupported (Google Drive accepts only "w"). Plain "w" may leave old bytes
+            // at the end on some providers: use it only if the new file is not shorter.
+            val len = try {
+                cr.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+            } catch (_: Exception) {
+                -1L
             }
+            if (len < 0 || tmp.length() < len) throw e
+            cr.openOutputStream(uri, "w")
+        } ?: throw java.io.FileNotFoundException("cannot write")
+        try {
+            stream.use { out -> tmp.inputStream().use { it.copyTo(out) } }
         } catch (e: IOException) {
             val keep = File(context.getExternalFilesDir(null) ?: context.filesDir, "unsaved-$name")
             tmp.copyTo(keep, overwrite = true)

@@ -200,7 +200,7 @@ class MainActivity : ComponentActivity() {
             }.onFailure { e ->
                 refreshEditState()
                 val noPerm = (e as? PdfDocument.SaveException)?.noPermission == true
-                status = if (noPerm) "Not saved: Margo may not write into this file. Save makes a copy."
+                status = if (noPerm) "Not saved: ${e.message} Save makes a copy."
                 else (e.message ?: "Saving failed")
                 if (noPerm && !auto) offerSaveAs = true
                 else if (!auto) toast(e.message ?: "Saving failed")
@@ -749,7 +749,7 @@ class MainActivity : ComponentActivity() {
                     colors = if (commentsOpen) ButtonDefaults.textButtonColors(
                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     ) else ButtonDefaults.textButtonColors(),
-                ) { Text("Comments") }
+                ) { Text("Notes") }
                 TextButton(onClick = { if (findOpen) closeFind() else openFind() }) { Text("Find") }
                 TextButton(onClick = { save() }, enabled = dirty || typing) { Text("Save") }
                 TextButton(onClick = { undo() }, enabled = canUndo) { Text("Undo") }
