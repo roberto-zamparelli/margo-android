@@ -555,6 +555,46 @@ class PdfDocument private constructor(
         true
     }
 
+    /** A comment for the comments list; [editable]: made by Margo (others' are read only). */
+    class CommentEntry(val page: Int, val xref: Int, val text: String, val rect: RectF, val editable: Boolean)
+
+    /** Every comment-like annotation, in reading order (desktop: all_comments). Slow. */
+    fun allComments(): List<CommentEntry> {
+        val out = ArrayList<CommentEntry>()
+        for (pg in 0 until pageCount) synchronized(lock) {
+            if (closed || pdf == null) return out
+            val p = try {
+                doc.loadPage(pg) as? PDFPage
+            } catch (e: RuntimeException) {
+                null
+            } ?: return@synchronized
+            try {
+                for (a in p.annotations ?: emptyArray()) {
+                    val x = a.getObject().asIndirect()
+                    val md = margoData(a)
+                    val c = md?.let { CommentData.parse(it) }
+                    if (c != null) {
+                        val b = if (c.lines != null) c.box() else c.rect
+                        out.add(CommentEntry(pg, x, c.text, RectF(b.x0.toFloat(), b.y0.toFloat(), b.x1.toFloat(), b.y1.toFloat()), true))
+                    } else if (md == null || CommentData.leaderId(md) == null) {
+                        val t = (a.contents ?: "").trim()
+                        if (t.isNotEmpty() || a.type == PDFAnnotation.TYPE_TEXT || a.type == PDFAnnotation.TYPE_FREE_TEXT) {
+                            if (t.isNotEmpty()) {
+                                val b = a.bounds
+                                out.add(CommentEntry(pg, x, t, RectF(b.x0, b.y0, b.x1, b.y1), false))
+                            }
+                        }
+                    }
+                }
+            } catch (e: RuntimeException) {
+            } finally {
+                p.destroy()
+            }
+        }
+        out.sortWith(compareBy<CommentEntry>({ it.page }, { Math.round(it.rect.top) }, { it.rect.left }))
+        return out
+    }
+
     /** Result of moving / recolouring a comment: the new object number, or why it failed. */
     class Rewrite(val xref: Int?, val error: String?)
 
@@ -562,7 +602,9 @@ class PdfDocument private constructor(
      * Move a comment by (dx, dy) and/or give it a new colour; the text is laid out again
      * in its new place and the leader re-routed (desktop: rewrite_comment).
      */
-    fun rewriteComment(page: Int, xref: Int, dx: Double, dy: Double, color: DoubleArray? = null): Rewrite = synchronized(lock) {
+    fun rewriteComment(
+        page: Int, xref: Int, dx: Double, dy: Double, color: DoubleArray? = null, newText: String? = null,
+    ): Rewrite = synchronized(lock) {
         val d = pdf ?: return Rewrite(null, null)
         if (closed) return Rewrite(null, null)
         val p = doc.loadPage(page) as PDFPage
@@ -575,15 +617,20 @@ class PdfDocument private constructor(
             val sx = maxOf(0.0, pr.left - r.x0) - maxOf(0.0, r.x1 - pr.right)
             val sy = maxOf(0.0, pr.top - r.y0) - maxOf(0.0, r.y1 - pr.bottom)
             r = r.offset(sx, sy)
+            val text = newText ?: data.text
             val sn = CommentSnap(data, xref)
             removeAnnot(p, xref)
-            val lay = freeSpaceOf(p, r).fit(data.text)
+            val lay = if (text.isNotBlank()) freeSpaceOf(p, r).fit(text) else null
             if (lay == null) {
                 restoreAll(p, page, listOf(sn)) // put it back as it was
                 changed(page)
-                return Rewrite(sn.xref, "Not enough white space for this comment.")
+                return Rewrite(
+                    null,
+                    if (text.isNotBlank()) "Not enough white space for this comment."
+                    else "A comment cannot be empty (use Delete to delete it).",
+                )
             }
-            val nx = writeComment(p, page, r, data.text, lay, color ?: data.color, data.anchor)
+            val nx = writeComment(p, page, r, text, lay, color ?: data.color, data.anchor)
             push(page, remove = listOf(nx), restore = listOf(sn))
             changed(page)
             Rewrite(nx, null)

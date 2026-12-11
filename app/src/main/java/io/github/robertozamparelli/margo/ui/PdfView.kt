@@ -1341,16 +1341,36 @@ class PdfView(context: Context) : View(context) {
         if (selComment && selPage >= 0) editComment(selPage, selXref)
     }
 
-    private fun moveComment(page: Int, xref: Int, dx: Double, dy: Double, color: DoubleArray? = null) {
+    /** Comments list: give a comment new text. Returns its new object number, or null. */
+    fun setCommentText(page: Int, xref: Int, text: String): Int? {
+        commitSession()
+        clearSelection()
+        return moveComment(page, xref, 0.0, 0.0, null, text)
+    }
+
+    /** Comments list: scroll to a comment and select it (desktop: show_comment). */
+    fun showComment(page: Int, xref: Int, rect: RectF) {
         val d = doc ?: return
-        val res = d.rewriteComment(page, xref, dx, dy, color)
+        commitSession()
+        pushHistory()
+        showPage(page, max(d.pageBounds[page].top, rect.top - 16))
+        val cx = sx(page, ((rect.left + rect.right) / 2).toDouble())
+        if (cx < 20 || cx > width - 20) { offX += cx - width / 2f; clamp() }
+        selectXref(page, xref)
+        invalidate()
+    }
+
+    private fun moveComment(page: Int, xref: Int, dx: Double, dy: Double, color: DoubleArray? = null, text: String? = null): Int? {
+        val d = doc ?: return null
+        val res = d.rewriteComment(page, xref, dx, dy, color, text)
         if (res.xref == null) {
             res.error?.let {
                 performHapticFeedback(android.view.HapticFeedbackConstants.REJECT)
                 listener?.onStatus(it)
             }
+            renderer?.pageChanged(page)
             invalidate()
-            return
+            return null
         }
         renderer?.pageChanged(page)
         listener?.onEdited()
@@ -1361,6 +1381,7 @@ class PdfView(context: Context) : View(context) {
             ghosts.add(g)
         }
         invalidate()
+        return res.xref
     }
 
     /** Colour for new comments; also recolours the comment being typed, or the selected one. */

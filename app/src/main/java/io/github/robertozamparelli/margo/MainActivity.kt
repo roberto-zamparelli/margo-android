@@ -62,6 +62,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
@@ -170,6 +173,7 @@ class MainActivity : ComponentActivity() {
     private fun refreshEditState() {
         canUndo = pdf?.canUndo() == true
         dirty = pdf?.dirty == true
+        refreshComments()
     }
 
     /**
@@ -282,6 +286,7 @@ class MainActivity : ComponentActivity() {
                 pdf = d
                 page = 0
                 if (findOpen) closeFind()
+                comments = emptyList(); pickComment(null)
                 pdfView.setDocument(d)
                 syncPen()
                 refreshEditState()
@@ -359,6 +364,14 @@ class MainActivity : ComponentActivity() {
 
     // Keys the page view did not use: the desktop's tool shortcuts.
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (pdf != null && keyCode == KeyEvent.KEYCODE_F9) {
+            toggleComments()
+            return true
+        }
+        if (pdf != null && keyCode == KeyEvent.KEYCODE_F3) {
+            findStep(if (event.isShiftPressed) -1 else 1)
+            return true
+        }
         if (pdf != null && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
             when (keyCode) {
                 KeyEvent.KEYCODE_S -> selectTool(Tool.SELECT, toggle = false)
@@ -397,10 +410,6 @@ class MainActivity : ComponentActivity() {
             openFind()
             return true
         }
-        if (pdf != null && keyCode == KeyEvent.KEYCODE_F3) {
-            findStep(if (event.isShiftPressed) -1 else 1)
-            return true
-        }
         if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_S) {
             if (event.isShiftPressed) saveAs() else save()
             return true
@@ -413,6 +422,127 @@ class MainActivity : ComponentActivity() {
     }
 
     private var findFocusTick by mutableIntStateOf(0)
+
+    // Comments panel (desktop: the Comments dock, F9)
+    private var commentsOpen by mutableStateOf(false)
+    private var comments by mutableStateOf<List<PdfDocument.CommentEntry>>(emptyList())
+    private var commentFilter by mutableStateOf("")
+    private var picked by mutableStateOf<PdfDocument.CommentEntry?>(null)
+    private var pickedText by mutableStateOf("")
+    private var commentsJob: kotlinx.coroutines.Job? = null
+
+    private fun toggleComments() {
+        commentsOpen = !commentsOpen
+        if (commentsOpen) refreshComments() else picked = null
+    }
+
+    /** Read the list again (after edits); [keep]: object number to keep selected. */
+    private fun refreshComments(keep: Int? = picked?.xref) {
+        val d = pdf ?: return
+        if (!commentsOpen) return
+        commentsJob?.cancel()
+        commentsJob = lifecycleScope.launch {
+            val list = withContext(Dispatchers.Default) { d.allComments() }
+            if (pdf !== d) return@launch
+            comments = list
+            val sel = list.firstOrNull { it.xref == keep }
+            if (sel?.xref != picked?.xref || sel == null) pickComment(sel)
+            else picked = sel
+        }
+    }
+
+    private fun pickComment(c: PdfDocument.CommentEntry?) {
+        picked = c
+        pickedText = c?.text ?: ""
+    }
+
+    private fun applyComment() {
+        val c = picked ?: return
+        if (!c.editable || pickedText == c.text) return
+        val bad = pickedText.filter { it != '\n' && !io.github.robertozamparelli.margo.comment.Helv.encodable(it) }.toSet()
+        if (bad.isNotEmpty()) {
+            toast("These characters are not supported yet: " + bad.sorted().joinToString(" "))
+            return
+        }
+        val nx = pdfView.setCommentText(c.page, c.xref, pickedText.replace("\r\n", "\n"))
+        if (nx != null) {
+            status = "Comment updated."
+            refreshComments(keep = nx)
+        }
+    }
+
+    @Composable
+    private fun CommentsPanel(modifier: Modifier) {
+        Column(modifier.background(MaterialTheme.colorScheme.surfaceVariant).padding(6.dp)) {
+            androidx.compose.foundation.text.BasicTextField(
+                value = commentFilter,
+                onValueChange = { commentFilter = it },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                decorationBox = { inner ->
+                    if (commentFilter.isEmpty()) Text(
+                        "Search in comments\u2026", style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    inner()
+                },
+            )
+            Spacer(Modifier.height(6.dp))
+            val q = commentFilter.trim().lowercase()
+            val shown = if (q.isEmpty()) comments else comments.filter { q in it.text.lowercase() }
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
+                items(shown.size) { i ->
+                    val c = shown[i]
+                    val one = c.text.split(Regex("\\s+")).joinToString(" ").let { if (it.length < 160) it else it.take(157) + "\u2026" }
+                    Text(
+                        "p. ${c.page + 1}   $one",
+                        Modifier.fillMaxWidth()
+                            .background(if (c.xref == picked?.xref) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                            .combinedClickable(
+                                onClick = { pickComment(c) },
+                                onDoubleClick = { pickComment(c); pdfView.showComment(c.page, c.xref, c.rect) },
+                            )
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (c.editable) MaterialTheme.colorScheme.onSurface else Color.Gray,
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            val c = picked
+            Text(
+                when {
+                    c == null -> "Tap a comment to edit it; double-tap to see it in the text."
+                    c.editable -> "Comment on page ${c.page + 1}"
+                    else -> "Comment on page ${c.page + 1} (made by another program: read only)"
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(4.dp))
+            androidx.compose.foundation.text.BasicTextField(
+                value = pickedText,
+                onValueChange = { pickedText = it },
+                enabled = c?.editable == true,
+                textStyle = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.fillMaxWidth().height(120.dp).background(MaterialTheme.colorScheme.surface)
+                    .padding(8.dp)
+                    .onPreviewKeyEvent { e ->
+                        if (e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown && e.isCtrlPressed &&
+                            (e.key == androidx.compose.ui.input.key.Key.Enter || e.key == androidx.compose.ui.input.key.Key.NumPadEnter)
+                        ) { applyComment(); true } else false
+                    },
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { applyComment() }, enabled = c?.editable == true && pickedText != c.text) {
+                    Text("Apply (Ctrl+Enter)")
+                }
+                Spacer(Modifier.weight(1f))
+                if (c != null) TextButton(onClick = { pdfView.showComment(c.page, c.xref, c.rect) }) { Text("Go to") }
+            }
+        }
+    }
 
     private fun openFind() {
         findOpen = true
@@ -535,7 +665,8 @@ class MainActivity : ComponentActivity() {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                 Toolbar()
                 if (pdf != null && (tool != Tool.VIEW || status != null || selection != null || typing)) OptionsRow()
-                Box(Modifier.weight(1f).fillMaxWidth()) {
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                Box(Modifier.weight(1f).fillMaxHeight()) {
                     // Always in the composition, so the view (and its caches) is never recreated.
                     AndroidView(factory = { pdfView }, modifier = Modifier.fillMaxSize())
                     if (pdf == null) {
@@ -553,6 +684,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     if (loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
+                }
+                if (pdf != null && commentsOpen) CommentsPanel(Modifier.width(380.dp).fillMaxHeight())
                 }
                 if (pdf != null && findOpen) FindBar()
             }
@@ -611,6 +744,12 @@ class MainActivity : ComponentActivity() {
                     ) { Text(t.label) }
                 }
                 Spacer(Modifier.width(16.dp))
+                TextButton(
+                    onClick = { toggleComments() },
+                    colors = if (commentsOpen) ButtonDefaults.textButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    ) else ButtonDefaults.textButtonColors(),
+                ) { Text("Comments") }
                 TextButton(onClick = { if (findOpen) closeFind() else openFind() }) { Text("Find") }
                 TextButton(onClick = { save() }, enabled = dirty || typing) { Text("Save") }
                 TextButton(onClick = { undo() }, enabled = canUndo) { Text("Undo") }
