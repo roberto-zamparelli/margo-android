@@ -60,6 +60,9 @@ class PdfView(context: Context) : View(context) {
         fun onSessionChanged(active: Boolean)
         /** Ask the user; [yes] runs if they agree. */
         fun onConfirm(title: String, message: String, yes: () -> Unit)
+
+        /** The pen was held still on empty space (the desktop's right-click). */
+        fun onPenLongPress()
     }
 
     var listener: Listener? = null
@@ -685,12 +688,55 @@ class PdfView(context: Context) : View(context) {
 
     private val pt = FloatArray(2)
 
+    // Long press of the pen on empty space = the desktop's right-click: Comment <-> Mark,
+    // next colour in Draw. Only if the pen stays still from the start.
+    private var pressX = 0f
+    private var pressY = 0f
+    private var pressFired = false
+    private val longPress = Runnable {
+        pressFired = true
+        stroke = null
+        mark = null
+        cdrag = null
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        listener?.onPenLongPress()
+        invalidate()
+    }
+
+    /** True if the event belongs to a long press (and must not reach the tool). */
+    private fun longPressEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pressFired = false
+                removeCallbacks(longPress)
+                if (session != null || tool !in setOf(Tool.COMMENT, Tool.MARK, Tool.DRAW)) return false
+                val pg = pagePoint(e.x, e.y)
+                if (pg >= 0 && doc?.annotAt(pg, pp[0], pp[1], max(4f, 12f / scale)) != null) return false
+                pressX = e.x
+                pressY = e.y
+                postDelayed(longPress, LONG_PRESS_MS)
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pressFired) return true
+                if (abs(e.x - pressX) + abs(e.y - pressY) > LONG_PRESS_SLOP) removeCallbacks(longPress)
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPress)
+                return pressFired.also { pressFired = false }
+            }
+        }
+        return pressFired
+    }
+
     private fun penToolEvent(e: MotionEvent) {
         val d = doc ?: return
         if (!d.editable) {
             if (e.actionMasked == MotionEvent.ACTION_DOWN) listener?.onStatus("This document cannot be annotated.")
             return
         }
+        if (longPressEvent(e)) return
         when {
             session != null || cdrag != null || tool == Tool.COMMENT || tool == Tool.VIEW -> commentEvent(e)
             tool == Tool.DRAW -> drawEvent(e)
@@ -1978,6 +2024,8 @@ class PdfView(context: Context) : View(context) {
     }
 
     companion object {
+        private const val LONG_PRESS_MS = 600L
+        private const val LONG_PRESS_SLOP = 12f // screen pixels
         private const val GAP = 8f     // points between pages
         private const val MARGIN = 6f  // pixels left and right at fit width
         private const val PALM_MS = 250L // finger ignored this long after the pen was near

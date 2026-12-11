@@ -241,6 +241,19 @@ class MainActivity : ComponentActivity() {
                     if (kind == "comment") syncCommentColor()
                 }
 
+                override fun onPenLongPress() {
+                    when (tool) { // as the desktop's right-click
+                        Tool.COMMENT -> selectTool(Tool.MARK, toggle = false)
+                        Tool.MARK -> selectTool(Tool.COMMENT, toggle = false)
+                        Tool.DRAW -> {
+                            val i = (colors["DRAW"]!! + 1) % Style.HIGHLIGHT_COLORS.size
+                            setColor(i)
+                            status = "Colour: ${Style.HIGHLIGHT_COLORS[i].first}"
+                        }
+                        else -> {}
+                    }
+                }
+
                 override fun onSessionChanged(active: Boolean) {
                     typing = active
                     if (active) syncCommentColor()

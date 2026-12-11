@@ -11,10 +11,10 @@ enum class Tool(val label: String, val hint: String) {
     COMMENT(
         "Comment",
         "Drag a rectangle with the pen and type · tap a word first for an arrow · " +
-            "tap a comment to select / move / delete it",
+            "tap a comment to select / move / delete it · long press on empty space: Mark",
     ),
-    MARK("Mark", "Stroke over the text with the pen, letter by letter"),
-    DRAW("Draw", "Draw with the pen; hold it still for half a second to make the line straight"),
+    MARK("Mark", "Stroke over the text with the pen, letter by letter · long press on empty space: Comment"),
+    DRAW("Draw", "Draw with the pen; hold it still for half a second to make the line straight · long press: next colour"),
 }
 
 enum class MarkStyle(val label: String, val key: Char) {
