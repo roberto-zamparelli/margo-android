@@ -110,10 +110,16 @@ class PdfDocument private constructor(
     }
 
     /** What is needed to re-create an annotation made by Margo; null for others' annotations. */
-    private fun snapshot(a: PDFAnnotation): Snap? {
+    private fun snapshot(a: PDFAnnotation): Snap? = try {
+        snapshotOrThrow(a)
+    } catch (e: RuntimeException) {
+        null // MuPDF refuses some properties for some types: treat as not ours
+    }
+
+    private fun snapshotOrThrow(a: PDFAnnotation): Snap? {
         val x = a.getObject().asIndirect()
         val color = a.color ?: FloatArray(3)
-        val w = a.borderWidth.let { if (it <= 0f) Style.INK_WIDTH else it }
+        val w by lazy { a.borderWidth.let { if (it <= 0f) Style.INK_WIDTH else it } } // only ink and lines have one
         return when (a.type) {
             PDFAnnotation.TYPE_FREE_TEXT -> margoData(a)?.let { CommentData.parse(it) }?.let { CommentSnap(it, x) }
             PDFAnnotation.TYPE_HIGHLIGHT, PDFAnnotation.TYPE_UNDERLINE, PDFAnnotation.TYPE_STRIKE_OUT,
@@ -298,7 +304,13 @@ class PdfDocument private constructor(
         val type = a.type
         val md = margoData(a)
         val b = a.bounds
-        val quads = if (a.hasQuadPoints()) a.quadPoints.map { RectF(Rect(it).let { r -> RectF(r.x0, r.y0, r.x1, r.y1) }) } else emptyList()
+        // (MuPDF Java's Rect(Quad) gives an infinite rectangle: take the corners ourselves.)
+        val quads = if (a.hasQuadPoints()) a.quadPoints.map { q ->
+            RectF(
+                minOf(q.ul_x, q.ur_x, q.ll_x, q.lr_x), minOf(q.ul_y, q.ur_y, q.ll_y, q.lr_y),
+                maxOf(q.ul_x, q.ur_x, q.ll_x, q.lr_x), maxOf(q.ul_y, q.ur_y, q.ll_y, q.lr_y),
+            )
+        } else emptyList()
         val strokes = when {
             type == PDFAnnotation.TYPE_INK && a.hasInkList() -> a.inkList.map { st -> FloatArray(st.size * 2) { if (it % 2 == 0) st[it / 2].x else st[it / 2].y } }
             type == PDFAnnotation.TYPE_LINE && a.hasLine() -> a.line.let { l -> listOf(floatArrayOf(l[0].x, l[0].y, l[1].x, l[1].y)) }
