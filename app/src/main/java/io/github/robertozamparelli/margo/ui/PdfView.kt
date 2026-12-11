@@ -276,7 +276,17 @@ class PdfView(context: Context) : View(context) {
 
     private val winPos = IntArray(2)
 
+    // Compose lays out its children while drawing, after pre-draw listeners have run: so the
+    // shift is applied in onDraw, where the new position is known; the listener only makes
+    // sure onDraw runs when the view was moved without being invalidated.
     private val keepInPlace = android.view.ViewTreeObserver.OnPreDrawListener {
+        getLocationInWindow(winPos)
+        if (winPos[1] != lastTop) invalidate()
+        true
+    }
+
+    /** Keep the page still on screen when a bar above the view appears or disappears. */
+    private fun keepPageInPlace() {
         getLocationInWindow(winPos)
         val top = winPos[1]
         if (doc != null && lastTop != Int.MIN_VALUE && top != lastTop && width == lastWidth) {
@@ -285,7 +295,6 @@ class PdfView(context: Context) : View(context) {
         }
         lastTop = top
         lastWidth = width
-        true
     }
 
     override fun onAttachedToWindow() {
@@ -339,6 +348,7 @@ class PdfView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        keepPageInPlace()
         // Compose hosts this view without clipping: don't draw under the system bars.
         canvas.clipRect(0, 0, width, height)
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
