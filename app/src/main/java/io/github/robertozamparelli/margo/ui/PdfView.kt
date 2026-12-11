@@ -872,7 +872,48 @@ class PdfView(context: Context) : View(context) {
         }
     }
 
+    // ---- text search (desktop: find) ------------------------------------------------
+
+    /** Matches: page and one rectangle per line (page coordinates). */
+    private var findHits: List<Pair<Int, List<RectF>>> = emptyList()
+    private var findCur = -1
+    private val findPaint = Paint().apply { style = Paint.Style.FILL }
+
+    /** Show the matches; [cur] (if >= 0) is made visible and drawn stronger. */
+    fun setFind(hits: List<Pair<Int, List<RectF>>>, cur: Int) {
+        findHits = hits
+        findCur = cur
+        hits.getOrNull(cur)?.let { (pg, rects) -> scrollToRect(pg, rects[0]) }
+        invalidate()
+    }
+
+    /** Make a page rectangle visible, putting it a third down the screen if it was not. */
+    private fun scrollToRect(page: Int, rc: RectF) {
+        if (doc == null) return
+        scroller.forceFinished(true)
+        val cy = sy(page, ((rc.top + rc.bottom) / 2).toDouble())
+        val cx = sx(page, ((rc.left + rc.right) / 2).toDouble())
+        if (cy < 40 || cy > height - 40) offY += cy - height / 3f
+        if (cx < 20 || cx > width - 20) offX += cx - width / 2f
+        clamp()
+    }
+
+    private fun drawFindHits(canvas: Canvas) {
+        for ((i, h) in findHits.withIndex()) {
+            val (pg, rects) = h
+            if (pg !in visiblePages) continue
+            findPaint.color = if (i == findCur) Color.argb(150, 255, 120, 0) else Color.argb(70, 255, 200, 0)
+            for (rc in rects) {
+                canvas.drawRect(
+                    sx(pg, rc.left.toDouble()) - 1, sy(pg, rc.top.toDouble()) - 1,
+                    sx(pg, rc.right.toDouble()) + 1, sy(pg, rc.bottom.toDouble()) + 1, findPaint,
+                )
+            }
+        }
+    }
+
     private fun drawOverlays(canvas: Canvas) {
+        drawFindHits(canvas)
         inkPaint.strokeWidth = max(1f, Style.INK_WIDTH * scale)
         // Ghosts stay until their page has been rendered again with the new annotation.
         ghosts.removeAll { g ->

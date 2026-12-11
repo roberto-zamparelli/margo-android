@@ -15,11 +15,14 @@ class PageText(st: StructuredText) {
     private val box: FloatArray
     /** Line of each character (a running number: block and line together). */
     private val line: IntArray
+    /** Unicode code point of each character. */
+    private val code: IntArray
     val size: Int
 
     init {
         val b = ArrayList<Float>()
         val l = ArrayList<Int>()
+        val c = ArrayList<Int>()
         var lineNo = 0
         for (block in st.blocks ?: emptyArray()) {
             for (tl in block.lines ?: emptyArray()) {
@@ -28,13 +31,58 @@ class PageText(st: StructuredText) {
                     b.add(min(q.ul_x, q.ll_x)); b.add(min(q.ul_y, q.ur_y))
                     b.add(max(q.ur_x, q.lr_x)); b.add(max(q.ll_y, q.lr_y))
                     l.add(lineNo)
+                    c.add(ch.c)
                 }
                 lineNo++
             }
         }
         box = b.toFloatArray()
         line = l.toIntArray()
+        code = c.toIntArray()
         size = line.size
+    }
+
+    // The page as one string for searching (desktop: PageText.search): lines joined with a
+    // space, words hyphenated across lines put back together, runs of spaces made one.
+    private val flat: Pair<String, IntArray> by lazy {
+        val buf = StringBuilder()
+        val idx = ArrayList<Int>()
+        for (n in 0 until size) {
+            if (n > 0 && line[n] != line[n - 1]) {
+                if (buf.isNotEmpty() && buf.last() == '-' && Character.isLowerCase(code[n])) {
+                    buf.setLength(buf.length - 1)
+                    idx.removeAt(idx.size - 1)
+                } else if (buf.isNotEmpty() && !buf.last().isWhitespace()) {
+                    buf.append(' ')
+                    idx.add(-1)
+                }
+            }
+            var cp = code[n]
+            if (Character.isWhitespace(cp) || Character.isSpaceChar(cp)) {
+                if (buf.isNotEmpty() && buf.last().isWhitespace()) continue
+                cp = ' '.code
+            }
+            val units = Character.toChars(cp)
+            buf.append(units)
+            repeat(units.size) { idx.add(n) }
+        }
+        buf.toString() to idx.toIntArray()
+    }
+
+    /** Character ranges (first, last) matching [query]. */
+    fun search(query: String, matchCase: Boolean, wholeWord: Boolean): List<Pair<Int, Int>> {
+        val words = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return emptyList()
+        var q = words.joinToString("\\s+") { Regex.escape(it) }
+        if (wholeWord) q = "(?<!\\w)$q(?!\\w)"
+        val re = if (matchCase) Regex(q) else Regex(q, RegexOption.IGNORE_CASE)
+        val (text, idx) = flat
+        val out = ArrayList<Pair<Int, Int>>()
+        for (m in re.findAll(text)) {
+            val ids = m.range.map { idx[it] }.filter { it >= 0 }
+            if (ids.isNotEmpty()) out.add(ids.first() to ids.last())
+        }
+        return out
     }
 
     /** The character nearest to (x, y); vertical distance counts double, as on the desktop. */

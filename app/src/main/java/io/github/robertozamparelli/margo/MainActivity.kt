@@ -62,6 +62,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -95,6 +100,18 @@ class MainActivity : ComponentActivity() {
     private var saving: kotlinx.coroutines.Job? = null
     private var offerSaveAs by mutableStateOf(false)
     private var confirm by mutableStateOf<Triple<String, String, () -> Unit>?>(null)
+
+    // Text search (desktop: the find bar at the bottom)
+    private var findOpen by mutableStateOf(false)
+    private var findText by mutableStateOf("")
+    private var findCase by mutableStateOf(false)
+    private var findWord by mutableStateOf(false)
+    private var findCount by mutableStateOf("")
+    private var findHits: List<Pair<Int, List<android.graphics.RectF>>> = emptyList()
+    private var findCur = -1
+    private var findKey: Triple<String, Boolean, Boolean>? = null
+    private var findJob: kotlinx.coroutines.Job? = null
+    private val findFocus = androidx.compose.ui.focus.FocusRequester()
     private var selection by mutableStateOf<String?>(null) // "comment", "annotation" or null
     private var typing by mutableStateOf(false)
     private var commentColor by mutableIntStateOf(0)
@@ -264,6 +281,7 @@ class MainActivity : ComponentActivity() {
                 val old = pdf
                 pdf = d
                 page = 0
+                if (findOpen) closeFind()
                 pdfView.setDocument(d)
                 syncPen()
                 refreshEditState()
@@ -375,6 +393,14 @@ class MainActivity : ComponentActivity() {
             askPage = true
             return true
         }
+        if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_F) {
+            openFind()
+            return true
+        }
+        if (pdf != null && keyCode == KeyEvent.KEYCODE_F3) {
+            findStep(if (event.isShiftPressed) -1 else 1)
+            return true
+        }
         if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_S) {
             if (event.isShiftPressed) saveAs() else save()
             return true
@@ -384,6 +410,109 @@ class MainActivity : ComponentActivity() {
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private var findFocusTick by mutableIntStateOf(0)
+
+    private fun openFind() {
+        findOpen = true
+        findFocusTick++ // FindBar focuses its field once it is on screen
+    }
+
+    private fun closeFind() {
+        findOpen = false
+        findJob?.cancel()
+        findHits = emptyList(); findCur = -1; findKey = null; findCount = ""
+        pdfView.setFind(emptyList(), -1)
+        pdfView.requestFocus()
+    }
+
+    /** Next (1) or previous (-1) match; a new query searches the whole document first. */
+    private fun findStep(direction: Int) {
+        val d = pdf ?: return
+        if (!findOpen) { openFind(); if (findText.isBlank()) return }
+        val q = findText.trim()
+        if (q.isEmpty()) { closeFind(); findOpen = true; return }
+        val key = Triple(q, findCase, findWord)
+        if (key != findKey) {
+            findKey = key
+            findJob?.cancel()
+            val here = page
+            findCount = "searching…"
+            findJob = lifecycleScope.launch {
+                val hits = withContext(Dispatchers.Default) {
+                    val out = ArrayList<Pair<Int, List<android.graphics.RectF>>>()
+                    for (pg in 0 until d.pageCount) {
+                        kotlinx.coroutines.yield()
+                        for (rects in d.search(pg, q, findCase, findWord)) out.add(pg to rects)
+                    }
+                    out
+                }
+                findHits = hits
+                findCur = when {
+                    hits.isEmpty() -> -1
+                    direction > 0 -> hits.indexOfFirst { it.first >= here }.let { if (it < 0) 0 else it }
+                    else -> hits.indexOfLast { it.first <= here }.let { if (it < 0) hits.size - 1 else it }
+                }
+                showFind()
+            }
+            return
+        }
+        if (findHits.isNotEmpty()) findCur = (findCur + direction).mod(findHits.size)
+        showFind()
+    }
+
+    private fun showFind() {
+        pdfView.setFind(findHits, findCur)
+        findCount = if (findHits.isEmpty()) "not found" else "${findCur + 1} of ${findHits.size}"
+    }
+
+    @Composable
+    private fun FindBar() {
+        androidx.compose.runtime.LaunchedEffect(findFocusTick) { runCatching { findFocus.requestFocus() } }
+        Row(
+            Modifier.fillMaxWidth().height(52.dp).background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Find:", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(8.dp))
+            androidx.compose.foundation.text.BasicTextField(
+                value = findText,
+                onValueChange = { findText = it },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge,
+                keyboardOptions = KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { findStep(1) }),
+                modifier = Modifier.width(360.dp).focusRequester(findFocus)
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .onPreviewKeyEvent { e ->
+                        if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (e.key) {
+                            androidx.compose.ui.input.key.Key.Enter, androidx.compose.ui.input.key.Key.NumPadEnter -> {
+                                findStep(if (e.isShiftPressed) -1 else 1); true
+                            }
+                            androidx.compose.ui.input.key.Key.Escape -> { closeFind(); true }
+                            androidx.compose.ui.input.key.Key.F3 -> { findStep(if (e.isShiftPressed) -1 else 1); true }
+                            else -> false
+                        }
+                    },
+            )
+            Spacer(Modifier.width(8.dp))
+            val small = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+            val onColors = ButtonDefaults.textButtonColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+            val offColors = ButtonDefaults.textButtonColors()
+            fun toggled(on: Boolean) = if (on) onColors else offColors
+            TextButton(onClick = { findCase = !findCase; if (findText.isNotBlank()) findStep(1) },
+                colors = toggled(findCase), contentPadding = small) { Text("Aa") }
+            TextButton(onClick = { findWord = !findWord; if (findText.isNotBlank()) findStep(1) },
+                colors = toggled(findWord), contentPadding = small) { Text("\u201cw\u201d") }
+            TextButton(onClick = { findStep(-1) }, contentPadding = small) { Text("\u25b2") }
+            TextButton(onClick = { findStep(1) }, contentPadding = small) { Text("\u25bc") }
+            Text(findCount, Modifier.padding(horizontal = 8.dp).weight(1f), style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = { closeFind() }) { Text("\u2715") }
+        }
     }
 
     private fun saveAs() {
@@ -425,6 +554,7 @@ class MainActivity : ComponentActivity() {
                     }
                     if (loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
                 }
+                if (pdf != null && findOpen) FindBar()
             }
             if (askPage) GoToPageDialog()
             confirm?.let { (title, msg, yes) ->
@@ -481,6 +611,7 @@ class MainActivity : ComponentActivity() {
                     ) { Text(t.label) }
                 }
                 Spacer(Modifier.width(16.dp))
+                TextButton(onClick = { if (findOpen) closeFind() else openFind() }) { Text("Find") }
                 TextButton(onClick = { save() }, enabled = dirty || typing) { Text("Save") }
                 TextButton(onClick = { undo() }, enabled = canUndo) { Text("Undo") }
                 TextButton(onClick = { askPage = true }) { Text("${page + 1} / ${d.pageCount}") }

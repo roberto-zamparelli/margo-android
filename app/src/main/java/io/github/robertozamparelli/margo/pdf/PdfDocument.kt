@@ -177,6 +177,12 @@ class PdfDocument private constructor(
         }
     }
 
+    /** Matches of [query] on [page]: for each, one rectangle per line. */
+    fun search(page: Int, query: String, matchCase: Boolean, wholeWord: Boolean): List<List<RectF>> {
+        val t = pageText(page) ?: return emptyList()
+        return t.search(query, matchCase, wholeWord).map { (i, j) -> t.lineRects(i, j) }.filter { it.isNotEmpty() }
+    }
+
     /**
      * Add annotations to [page] as one undoable step: [block] returns the object numbers it
      * created. The page must be redrawn afterwards.
