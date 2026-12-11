@@ -28,6 +28,7 @@ import io.github.robertozamparelli.margo.pdf.Style
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -391,8 +392,9 @@ class MainActivity : ComponentActivity() {
     /** Second row, as on the desktop: the tool's options (styles, colours) and a hint. */
     @Composable
     private fun OptionsRow() {
+        val small = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
         Row(
-            Modifier.fillMaxWidth().height(40.dp).background(MaterialTheme.colorScheme.surfaceVariant)
+            Modifier.fillMaxWidth().height(30.dp).background(MaterialTheme.colorScheme.surfaceVariant)
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -401,6 +403,7 @@ class MainActivity : ComponentActivity() {
                     val on = st == markStyle
                     TextButton(
                         onClick = { chooseMarkStyle(st) },
+                        contentPadding = small,
                         colors = if (on) ButtonDefaults.textButtonColors(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         ) else ButtonDefaults.textButtonColors(),
@@ -413,11 +416,11 @@ class MainActivity : ComponentActivity() {
                 Style.HIGHLIGHT_COLORS.forEachIndexed { i, (name, rgb) ->
                     val c = if (tool == Tool.MARK && markStyle == MarkStyle.HIGHLIGHT) Style.lighter(rgb) else rgb
                     Box(
-                        Modifier.padding(horizontal = 4.dp).size(28.dp)
+                        Modifier.padding(horizontal = 4.dp).size(22.dp)
                             .clip(CircleShape)
                             .background(Color(c[0], c[1], c[2]))
                             .border(
-                                if (i == current) 3.dp else 1.dp,
+                                if (i == current) 2.5.dp else 1.dp,
                                 if (i == current) MaterialTheme.colorScheme.primary else Color.Gray,
                                 CircleShape,
                             )
@@ -430,11 +433,11 @@ class MainActivity : ComponentActivity() {
             if (commentContext && tool != Tool.MARK && tool != Tool.DRAW) {
                 COMMENT_COLORS.forEachIndexed { i, (name, rgb) ->
                     Box(
-                        Modifier.padding(horizontal = 4.dp).size(28.dp)
+                        Modifier.padding(horizontal = 4.dp).size(22.dp)
                             .clip(CircleShape)
                             .background(Color(rgb[0].toFloat(), rgb[1].toFloat(), rgb[2].toFloat()))
                             .border(
-                                if (i == commentColor) 3.dp else 1.dp,
+                                if (i == commentColor) 2.5.dp else 1.dp,
                                 if (i == commentColor) MaterialTheme.colorScheme.primary else Color.Gray,
                                 CircleShape,
                             )
@@ -444,9 +447,9 @@ class MainActivity : ComponentActivity() {
                 }
                 Spacer(Modifier.width(12.dp))
             }
-            if (typing) TextButton(onClick = { pdfView.commitSession() }) { Text("Done") }
-            if (selection == "comment" && !typing) TextButton(onClick = { pdfView.editSelected() }) { Text("Edit") }
-            if (selection != null && !typing) TextButton(onClick = { pdfView.deleteSelected() }) { Text("Delete") }
+            if (typing) TextButton(onClick = { pdfView.commitSession() }, contentPadding = small) { Text("Done") }
+            if (selection == "comment" && !typing) TextButton(onClick = { pdfView.editSelected() }, contentPadding = small) { Text("Edit") }
+            if (selection != null && !typing) TextButton(onClick = { pdfView.deleteSelected() }, contentPadding = small) { Text("Delete") }
             val pending = if (tool == Tool.SELECT) "  (not available yet)" else ""
             val hint = status ?: (tool.hint + pending)
             Text(
