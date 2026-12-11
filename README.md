@@ -17,6 +17,11 @@ standard PDF annotations in the same format as the desktop app.
   (red, black, blue), delete.
 - **Marks** (highlight, underline, strike out, wavy underline) letter by letter, and **drawing**
   (hold the pen still to make a straight line).
+- **Select** text with the pen, in reading order (also across pages: the document scrolls
+  when the pen nears the edge of the screen) or by **rectangle** (table columns, copied with
+  tabs between cells); copy it, search for it or mark it.
+- **Several documents** open at once (tap the title to switch, Ctrl+Tab, Ctrl+W), each
+  reopening where you left it; **recent files** on the start screen and in the menu.
 - **Saving** into the same file, incrementally, also automatically when you leave the app
   (local files and Google Drive); Save as; **undo**, also after saving.
 - **Find** (Ctrl+F), **Notes** (the list of comments, F9), **presentation** (F5),
