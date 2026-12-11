@@ -1365,6 +1365,8 @@ class PdfView(context: Context) : View(context) {
     }
 
     private var deadChar = 0
+    private var deadDoubled = false
+    private fun isGrave(a: Int) = a == 0x300 || a == 0x2CB
 
     /** Keys while typing a comment (desktop: key_press with a session). */
     /** The printable form of a dead key's accent (grave key + space gives `). */
@@ -1455,13 +1457,18 @@ class PdfView(context: Context) : View(context) {
                 if (u and KeyCharacterMap.COMBINING_ACCENT != 0) { // dead key: wait for the letter
                     val acc = u and KeyCharacterMap.COMBINING_ACCENT_MASK
                     if (deadChar == 0) { deadChar = acc; return true }
-                    u = spacingAccent(deadChar) // the accent key twice: the accent itself
-                    deadChar = 0
+                    // The grave key twice: acute accent (` ` e -> é). The Honor keyboard has
+                    // no other way to type é: the system takes the Alt combinations.
+                    if (!deadDoubled && isGrave(deadChar) && isGrave(acc)) {
+                        deadChar = 0xB4; deadDoubled = true; return true
+                    }
+                    u = if (deadDoubled) '`'.code else spacingAccent(deadChar)
+                    deadChar = 0; deadDoubled = false
                 } else if (deadChar != 0) {
                     val combined = KeyEvent.getDeadChar(deadChar, u)
                     if (combined != 0) u = combined
-                    else if (u == ' '.code) u = spacingAccent(deadChar) // accent + space: the accent
-                    deadChar = 0
+                    else if (u == ' '.code) u = if (deadDoubled) '`'.code else spacingAccent(deadChar) // accent + space: the accent
+                    deadChar = 0; deadDoubled = false
                 }
                 val ch = u.toChar()
                 if (ch.isISOControl()) return false
