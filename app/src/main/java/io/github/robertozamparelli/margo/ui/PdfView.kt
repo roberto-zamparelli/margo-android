@@ -1526,16 +1526,22 @@ class PdfView(context: Context) : View(context) {
             .intersect(Box(pb.left.toDouble(), pb.top.toDouble(), pb.right.toDouble(), pb.bottom.toDouble()))
         val pa = pendingAnchor
         var anchor = if (pa != null && pa.first == c.page) pa.second to pa.third else null
-        // a "tap" tolerates a little hand movement: under 10 screen pixels
-        val click = max(r0.width, r0.height) * scale < 10
+        // a "tap" tolerates a little hand movement: under 12 dp on screen
+        val dens = resources.displayMetrics.density
+        val click = max(r0.width, r0.height) * scale < 12 * dens
+        // and it may land a little off a small glyph: 8 dp of tolerance, then snap onto it
+        val text = if (click) d.pageText(c.page) else null
+        val hit = text != null && text.onText(c.x0.toFloat(), c.y0.toFloat(), max(2f, 8 * dens / scale))
         when {
             !click && r0.width >= 15 && r0.height >= 6 -> {
                 pendingAnchor = null
                 if (anchor != null && r0.contains(anchor.first, anchor.second)) anchor = null
                 startSession(c.page, r0, "", false, anchor, commentColor)
             }
-            click && d.pageText(c.page)?.onText(c.x0.toFloat(), c.y0.toFloat(), 2f) == true -> {
-                pendingAnchor = Triple(c.page, c.x0, c.y0) // (new) point for an arrow
+            hit -> {
+                val (ax, ay) = text!!.clampToChar(text.nearest(c.x0.toFloat(), c.y0.toFloat()), c.x0.toFloat(), c.y0.toFloat())
+                pendingAnchor = Triple(c.page, ax.toDouble(), ay.toDouble()) // (new) point for an arrow
+                invalidate()
                 listener?.onStatus("Now drag the rectangle for the comment (Esc cancels the arrow).")
             }
             anchor != null -> listener?.onStatus("Drag a rectangle (a bit larger) for the comment; Esc cancels the arrow.")
@@ -2071,7 +2077,7 @@ class PdfView(context: Context) : View(context) {
             linePaint.pathEffect = dash
             canvas.drawLine(line.first.first, line.first.second, line.second.first, line.second.second, linePaint)
             dotPaint.color = argb(lineColor)
-            canvas.drawCircle(line.first.first, line.first.second, 5f, dotPaint)
+            canvas.drawCircle(line.first.first, line.first.second, 4f * resources.displayMetrics.density, dotPaint)
         }
         if (s == null || s.page !in visiblePages) return
         // the comment being typed

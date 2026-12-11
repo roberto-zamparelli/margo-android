@@ -116,6 +116,12 @@ class PageText(st: StructuredText) {
         return dx <= tol && dy <= tol
     }
 
+    /** The point (x, y) moved inside the box of character [n]. */
+    fun clampToChar(n: Int, x: Float, y: Float): Pair<Float, Float> {
+        val k = n * 4
+        return x.coerceIn(box[k], box[k + 2]) to y.coerceIn(box[k + 1], box[k + 3])
+    }
+
     /** One rectangle per line for the characters i..j (in either order). */
     fun lineRects(i: Int, j: Int): List<RectF> {
         val a = min(i, j)
