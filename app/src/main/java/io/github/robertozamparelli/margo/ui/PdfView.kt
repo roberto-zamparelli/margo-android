@@ -1178,7 +1178,7 @@ class PdfView(context: Context) : View(context) {
         val lay = s.layout
         listener?.onStatus(
             if (lay == null || lay.slots.isEmpty()) "No white space found in that rectangle."
-            else "Type the comment. Enter = new paragraph, Esc = finish.",
+            else "Type the comment. Enter = new paragraph, Ctrl+Enter or Done = finish.",
         )
         listener?.onSessionChanged(true)
         requestFocus()
@@ -1205,7 +1205,7 @@ class PdfView(context: Context) : View(context) {
         s.selAnchor = null
         s.carets = lay.carets(new)
         if (imeText.toString() != new) pushToIme(false)
-        if (!quiet) listener?.onStatus(String.format(java.util.Locale.US, "Font size %.2f pt.  Enter = new paragraph, Esc = finish.", lay.fs))
+        if (!quiet) listener?.onStatus(String.format(java.util.Locale.US, "Font size %.2f pt.  Enter = new paragraph, Ctrl+Enter or Done = finish.", lay.fs))
         invalidate()
         return true
     }
@@ -1754,6 +1754,29 @@ class PdfView(context: Context) : View(context) {
     }
 
     // ---- keyboard ------------------------------------------------------------------
+
+    // While a comment is being typed, keys from a physical keyboard are taken here, before
+    // the input method sees them. On this tablet the system switches input methods when
+    // typing starts after a pen touch (pen handwriting -> normal keyboard), and keys sent
+    // during the switch were lost or held back for minutes. The on-screen keyboard is not
+    // affected: it talks to [onCreateInputConnection].
+    private val preImeDown = HashSet<Int>()
+
+    override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+        if (io.github.robertozamparelli.margo.BuildConfig.DEBUG) android.util.Log.d("MargoKey", "preIme $event unicode=${event.unicodeChar}")
+        val keyboard = event.source == 0 || // 0: injected with adb
+            (event.source and android.view.InputDevice.SOURCE_KEYBOARD) == android.view.InputDevice.SOURCE_KEYBOARD
+        if (session != null && keyboard && !event.isSystem && event.flags and KeyEvent.FLAG_SOFT_KEYBOARD == 0) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (onKeyDown(event.keyCode, event)) {
+                    preImeDown.add(event.keyCode)
+                    return true
+                }
+                KeyEvent.ACTION_UP -> if (preImeDown.remove(event.keyCode)) return true
+            }
+        }
+        return super.dispatchKeyEventPreIme(event)
+    }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (doc == null) return super.onKeyDown(keyCode, event)
