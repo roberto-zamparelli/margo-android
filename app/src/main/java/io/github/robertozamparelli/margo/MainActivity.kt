@@ -351,6 +351,7 @@ class MainActivity : ComponentActivity() {
                 addRecent(uri, d.name)
             }.onFailure { e ->
                 toast("Cannot open the PDF: ${e.message ?: e.javaClass.simpleName}")
+                if (recent.any { it.first == uri }) saveRecent(recent.filter { it.first != uri }) // gone or moved
             }
         }
     }
