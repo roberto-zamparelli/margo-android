@@ -1077,7 +1077,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     if (docs.size >= 2) DropdownMenuItem(
-                        text = { Text("Next document") },
+                        text = { Text("Cycle through docs") },
                         trailingIcon = { Text("Ctrl+Tab", style = MaterialTheme.typography.bodySmall) },
                         onClick = { docsMenu = false; cycleDocument(1) },
                     )

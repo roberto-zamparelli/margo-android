@@ -783,6 +783,11 @@ class PdfView(context: Context) : View(context) {
 
     private fun penToolEvent(e: MotionEvent) {
         val d = doc ?: return
+        if (tool == Tool.SELECT && session == null && cdrag == null) { // selecting does not change the file
+            selectEvent(e)
+            invalidate()
+            return
+        }
         if (!d.editable) {
             if (e.actionMasked == MotionEvent.ACTION_DOWN) listener?.onStatus("This document cannot be annotated.")
             return
@@ -792,7 +797,6 @@ class PdfView(context: Context) : View(context) {
             session != null || cdrag != null || tool == Tool.COMMENT || tool == Tool.VIEW -> commentEvent(e)
             tool == Tool.DRAW -> drawEvent(e)
             tool == Tool.MARK -> markEvent(e)
-            tool == Tool.SELECT -> selectEvent(e)
         }
         invalidate()
     }
@@ -862,9 +866,16 @@ class PdfView(context: Context) : View(context) {
             clearTextSel()
         }
 
-    private class TextSel(val page: Int, val rects: List<RectF>, val text: String)
+    /** Selected text: line rectangles on one or more pages, and the text. */
+    private class TextSel(val parts: List<Pair<Int, List<RectF>>>, val text: String)
+
+    /** A text-flow selection from character i0 of page p0 to character j of page p1. */
+    private class SelDrag(val p0: Int, val i0: Int, var p1: Int, var j: Int) {
+        var parts: List<Pair<Int, List<RectF>>> = emptyList()
+    }
+
     private var textSel: TextSel? = null
-    private var selDrag: MarkDrag? = null
+    private var selDrag: SelDrag? = null
     private var selRectDrag: FloatArray? = null // page, x0, y0, x1, y1 (page coordinates)
     private var selRectRows: List<RectF> = emptyList()
 
@@ -872,6 +883,7 @@ class PdfView(context: Context) : View(context) {
     val selectedText get() = textSel?.text
 
     fun clearTextSel() {
+        stopSelScroll()
         if (textSel == null && selDrag == null && selRectDrag == null) return
         textSel = null
         selDrag = null
@@ -886,11 +898,87 @@ class PdfView(context: Context) : View(context) {
         val d = doc ?: return
         if (!d.editable) return listener?.onStatus("This document cannot be annotated.") ?: Unit
         clearTextSel()
-        if (d.addMarkup(t.page, style, t.rects, rgb)) {
-            renderer?.pageChanged(t.page)
+        if (d.addMarkups(t.parts, style, rgb)) {
+            for ((pg, _) in t.parts) renderer?.pageChanged(pg)
             listener?.onEdited()
         }
         invalidate()
+    }
+
+    /** Pages p0..p1 of a text-flow selection, each with its first and last character. */
+    private fun selRanges(s: SelDrag): List<Triple<Int, Int, Int>> {
+        val d = doc!!
+        val fwd = s.p0 < s.p1 || (s.p0 == s.p1 && s.i0 <= s.j)
+        val (pa, ia, pb, ib) = if (fwd) listOf(s.p0, s.i0, s.p1, s.j) else listOf(s.p1, s.j, s.p0, s.i0)
+        val out = ArrayList<Triple<Int, Int, Int>>()
+        for (pg in pa..pb) {
+            val n = d.pageText(pg)?.size ?: 0
+            if (n == 0) continue
+            out.add(Triple(pg, if (pg == pa) ia else 0, if (pg == pb) ib else n - 1))
+        }
+        return out
+    }
+
+    /** Move the end of the selection being dragged to screen point (x, y). */
+    private fun selDragTo(x: Float, y: Float) {
+        val d = doc!!
+        selDrag?.let { s ->
+            val pg = min(pageAt((y + offY) / scale), d.pageCount - 1)
+            val text = d.pageText(pg)
+            if (text == null || text.size == 0) return@let // keep the end on the last page with text
+            toPage(pg, x, y, pt)
+            val j = text.nearest(pt[0], pt[1])
+            if (pg != s.p1 || j != s.j || s.parts.isEmpty()) {
+                s.p1 = pg
+                s.j = j
+                s.parts = selRanges(s).map { (p, a, b) -> p to d.pageText(p)!!.lineRects(a, b) }
+            }
+        }
+        selRectDrag?.let { r ->
+            val pg = r[0].toInt()
+            toPage(pg, x, y, pt)
+            r[3] = pt[0]; r[4] = pt[1]
+            selRectRows = d.pageText(pg)?.rectSelect(rectOf(r))?.second ?: emptyList()
+        }
+    }
+
+    // While selecting, the pen near the top or bottom edge scrolls the document, faster
+    // the closer it gets, so that a selection can go on into the next pages.
+    private var selX = 0f
+    private var selY = 0f
+    private var selScrolling = false
+
+    private val selScroll = object : Runnable {
+        override fun run() {
+            if (selDrag == null && selRectDrag == null) return stopSelScroll()
+            val v = edgeSpeed(selY)
+            if (v == 0f) return stopSelScroll()
+            val before = offY
+            offY += v
+            clamp()
+            if (offY != before) {
+                selDragTo(selX, selY)
+                invalidate()
+            }
+            postOnAnimation(this)
+        }
+    }
+
+    /** Scroll speed (pixels per frame) for the pen at screen y: 0 away from the edges. */
+    private fun edgeSpeed(y: Float): Float {
+        val edge = 48f * resources.displayMetrics.density
+        val max = 28f * resources.displayMetrics.density
+        return when {
+            y < edge -> -max * min(1f, (edge - y) / edge)
+            y > height - edge -> max * min(1f, (y - (height - edge)) / edge)
+            else -> 0f
+        }
+    }
+
+    private fun stopSelScroll() {
+        if (!selScrolling) return
+        selScrolling = false
+        removeCallbacks(selScroll)
     }
 
     private fun selectEvent(e: MotionEvent) {
@@ -906,6 +994,7 @@ class PdfView(context: Context) : View(context) {
                     return
                 }
                 toPage(i, e.x, e.y, pt)
+                selX = e.x; selY = e.y
                 if (selectRect) {
                     selRectDrag = floatArrayOf(i.toFloat(), pt[0], pt[1], pt[0], pt[1])
                     selRectRows = emptyList()
@@ -917,33 +1006,29 @@ class PdfView(context: Context) : View(context) {
                 }
                 listener?.onStatus(null)
                 val n = text.nearest(pt[0], pt[1])
-                selDrag = MarkDrag(i, text, n, n, text.lineRects(n, n))
+                selDrag = SelDrag(i, n, i, n)
+                selDragTo(e.x, e.y)
             }
             MotionEvent.ACTION_MOVE -> {
-                selDrag?.let { m ->
-                    toPage(m.page, e.x, e.y, pt)
-                    val j = m.text.nearest(pt[0], pt[1])
-                    if (j != m.j) {
-                        m.j = j
-                        m.rects = m.text.lineRects(m.i, j)
-                    }
-                }
-                selRectDrag?.let { r ->
-                    val pg = r[0].toInt()
-                    toPage(pg, e.x, e.y, pt)
-                    r[3] = pt[0]; r[4] = pt[1]
-                    selRectRows = d.pageText(pg)?.rectSelect(rectOf(r))?.second ?: emptyList()
+                if (selDrag == null && selRectDrag == null) return
+                selX = e.x; selY = e.y
+                selDragTo(e.x, e.y)
+                if (!selScrolling && edgeSpeed(e.y) != 0f) {
+                    selScrolling = true
+                    postOnAnimation(selScroll)
                 }
             }
             MotionEvent.ACTION_UP -> {
-                selDrag?.let { m ->
+                stopSelScroll()
+                selDrag?.let { s ->
                     selDrag = null
-                    if (m.rects.isNotEmpty()) {
-                        val t = m.text.text(m.i, m.j)
-                        if (t.isNotEmpty()) {
-                            textSel = TextSel(m.page, m.rects, t)
-                            listener?.onTextSelection("Selected. Ctrl+C or Copy copies it.")
-                        }
+                    val t = selRanges(s).joinToString("\n") { (p, a, b) -> d.pageText(p)!!.text(a, b) }.trim()
+                    if (s.parts.isNotEmpty() && t.isNotEmpty()) {
+                        textSel = TextSel(s.parts, t)
+                        val np = s.parts.size
+                        listener?.onTextSelection(
+                            (if (np > 1) "Selected text on $np pages." else "Selected.") + " Ctrl+C or Copy copies it.",
+                        )
                     }
                 }
                 selRectDrag?.let { r ->
@@ -951,7 +1036,7 @@ class PdfView(context: Context) : View(context) {
                     val pg = r[0].toInt()
                     val (t, rows) = d.pageText(pg)?.rectSelect(rectOf(r)) ?: ("" to emptyList())
                     if (t.isNotEmpty()) {
-                        textSel = TextSel(pg, rows, t)
+                        textSel = TextSel(listOf(pg to rows), t)
                         val n = t.count { it == '\n' } + 1
                         listener?.onTextSelection("Selected $n row${if (n == 1) "" else "s"}. Copy puts cells separated by tabs.")
                     } else {
@@ -960,6 +1045,7 @@ class PdfView(context: Context) : View(context) {
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
+                stopSelScroll()
                 selDrag = null
                 selRectDrag = null
             }
@@ -978,8 +1064,8 @@ class PdfView(context: Context) : View(context) {
                 )
             }
         }
-        textSel?.let { fill(it.page, it.rects) }
-        selDrag?.let { fill(it.page, it.rects) }
+        textSel?.let { for ((pg, rects) in it.parts) fill(pg, rects) }
+        selDrag?.let { for ((pg, rects) in it.parts) fill(pg, rects) }
         selRectDrag?.let { r ->
             val pg = r[0].toInt()
             fill(pg, selRectRows)
@@ -1049,8 +1135,8 @@ class PdfView(context: Context) : View(context) {
         }
         clearSelection()
         listener?.onStatus(null)
-        val page = d.undo() ?: return
-        renderer?.pageChanged(page)
+        val pages = d.undo() ?: return
+        for (pg in pages) renderer?.pageChanged(pg)
         ghosts.clear()
         listener?.onEdited()
         invalidate()

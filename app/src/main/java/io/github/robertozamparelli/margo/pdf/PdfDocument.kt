@@ -90,7 +90,8 @@ class PdfDocument private constructor(
     private class InkSnap(val strokes: Array<Array<Point>>, val color: FloatArray, val width: Float, xref: Int) : Snap(xref)
     private class LineSnap(val a: Point, val b: Point, val color: FloatArray, val width: Float, xref: Int) : Snap(xref)
 
-    private class Step(val page: Int, val remove: MutableList<Int>, val restore: List<Snap>)
+    // withPrev: undone together with the step before it (a mark over several pages).
+    private class Step(val page: Int, val remove: MutableList<Int>, val restore: List<Snap>, var withPrev: Boolean = false)
 
     private val undoSteps = ArrayList<Step>()
 
@@ -245,20 +246,36 @@ class PdfDocument private constructor(
             finish(a, if (style == MarkStyle.HIGHLIGHT) Style.lighter(rgb) else rgb)
         }
 
-    /** Undo the last change; returns the page it was on, or null if there is nothing to undo. */
-    fun undo(): Int? = synchronized(lock) {
-        if (pdf == null || closed || openEdit >= 0) return null
-        val st = undoSteps.removeLastOrNull() ?: return null
-        if (undoSteps.size < savedSteps) savedSteps = -1 // the file now differs from every undo state
-        val p = doc.loadPage(st.page) as PDFPage
-        try {
-            for (x in st.remove) removeAnnot(p, x)
-            restoreAll(p, st.page, st.restore)
-        } finally {
-            changed(st.page)
-            p.destroy()
+    /** The same mark on several pages ([parts]: page and line rectangles), undone as one step. */
+    fun addMarkups(parts: List<Pair<Int, List<RectF>>>, style: MarkStyle, rgb: FloatArray): Boolean = synchronized(lock) {
+        var any = false
+        for ((page, rects) in parts) {
+            if (rects.isEmpty()) continue
+            if (!addMarkup(page, style, rects, rgb)) return any
+            if (any) undoSteps.last().withPrev = true
+            any = true
         }
-        st.page
+        any
+    }
+
+    /** Undo the last change; returns the pages it was on, or null if there is nothing to undo. */
+    fun undo(): List<Int>? = synchronized(lock) {
+        if (pdf == null || closed || openEdit >= 0 || undoSteps.isEmpty()) return null
+        val pages = ArrayList<Int>()
+        do {
+            val st = undoSteps.removeAt(undoSteps.size - 1)
+            if (undoSteps.size < savedSteps) savedSteps = -1 // the file now differs from every undo state
+            val p = doc.loadPage(st.page) as PDFPage
+            try {
+                for (x in st.remove) removeAnnot(p, x)
+                restoreAll(p, st.page, st.restore)
+            } finally {
+                changed(st.page)
+                p.destroy()
+            }
+            pages.add(st.page)
+        } while (st.withPrev && undoSteps.isNotEmpty())
+        pages
     }
 
     // While a comment is being edited, Undo cancels the edit.
