@@ -32,6 +32,10 @@ Download `Margo-<version>.apk` from the
 and open it; Android asks once to allow installing apps from the browser or file manager.
 Requires Android 10 or later on a 64-bit ARM device.
 
+Tested on a Honor MagicPad 2 with the Magic-Pencil 3. It should work on any Android 10+
+tablet with an active pen (S Pen, USI and similar); reports from other devices are welcome
+in the [Issues](https://github.com/roberto-zamparelli/margo-android/issues).
+
 ## Building
 
 Requirements: Android Studio (or the Android SDK plus a JDK 17+ with a compiler).
