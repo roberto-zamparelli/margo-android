@@ -117,7 +117,9 @@ class MainActivity : ComponentActivity() {
 
     // Text search (desktop: the find bar at the bottom)
     private var findOpen by mutableStateOf(false)
-    private var findText by mutableStateOf("")
+    // The field's value, with its selection: reopening Find selects the old text, as usual.
+    private var findField by mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(""))
+    private val findText get() = findField.text
     private var findCase by mutableStateOf(false)
     private var findWord by mutableStateOf(false)
     private var findCount by mutableStateOf("")
@@ -590,6 +592,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openFind() {
         findOpen = true
+        findField = findField.copy(selection = androidx.compose.ui.text.TextRange(0, findField.text.length))
         findFocusTick++ // FindBar focuses its field once it is on screen
     }
 
@@ -652,8 +655,8 @@ class MainActivity : ComponentActivity() {
             Text("Find:", style = MaterialTheme.typography.bodyMedium)
             Spacer(Modifier.width(8.dp))
             androidx.compose.foundation.text.BasicTextField(
-                value = findText,
-                onValueChange = { findText = it },
+                value = findField,
+                onValueChange = { findField = it },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.onSurface),

@@ -12,13 +12,28 @@ android {
         applicationId = "io.github.robertozamparelli.margo"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
+        versionCode = 1 // raise by one at each release
         versionName = "0.1"
         ndk { abiFilters += "arm64-v8a" } // the MagicPad; keeps the APK small
     }
+    // Release signing: the key comes from environment variables (GitHub Actions secrets,
+    // see .github/workflows/release.yml); without them the release APK is left unsigned.
+    val keystore = System.getenv("MARGO_KEYSTORE")
+    signingConfigs {
+        if (keystore != null) create("release") {
+            storeFile = file(keystore)
+            storePassword = System.getenv("MARGO_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("MARGO_KEY_ALIAS")
+            keyPassword = System.getenv("MARGO_KEYSTORE_PASSWORD")
+        }
+    }
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 shrinks the code from ~20 MB to a few MB; MuPDF is kept (proguard-rules.pro)
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (keystore != null) signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {

@@ -8,8 +8,29 @@ stays editable in desktop Margo, and vice versa: comments written into the white
 the page, anchored comments with leader arrows, marks and freehand drawing, all stored as
 standard PDF annotations in the same format as the desktop app.
 
-**Status:** early development. Milestone 2 (viewer: open, smooth scrolling, pinch zoom,
-fit width, page indicator, links with back/forward) is done; annotating is not there yet.
+## What it does
+
+- Smooth scrolling over hundreds of pages, pinch zoom, fit width, links with back/forward.
+- **Pen and finger:** the stylus annotates, the finger scrolls and zooms (palm rejection).
+- **Comments** typed with the keyboard into the white space of the page, shrinking the font
+  if needed; **anchored comments** with an arrow to a word; select, move, edit, recolour
+  (red, black, blue), delete.
+- **Marks** (highlight, underline, strike out, wavy underline) letter by letter, and **drawing**
+  (hold the pen still to make a straight line).
+- **Saving** into the same file, incrementally, also automatically when you leave the app
+  (local files and Google Drive); Save as; **undo**, also after saving.
+- **Find** (Ctrl+F), **Notes** (the list of comments, F9), **presentation** (F5),
+  **dark mode**, quick reference (F1).
+- Keyboard shortcuts as on the desktop when a keyboard is attached; a long press of the pen
+  on empty space switches Comment / Mark (the desktop's right-click).
+- No network access, no analytics.
+
+## Installing
+
+Download `Margo-<version>.apk` from the
+[Releases](https://github.com/roberto-zamparelli/margo-android/releases) page on the tablet
+and open it; Android asks once to allow installing apps from the browser or file manager.
+Requires Android 10 or later on a 64-bit ARM device.
 
 ## Building
 
@@ -20,13 +41,16 @@ Requirements: Android Studio (or the Android SDK plus a JDK 17+ with a compiler)
 ./gradlew installDebug           # installs it on a device connected with USB debugging
 ```
 
+Release APKs are built and signed by the GitHub Actions workflow
+`.github/workflows/release.yml` when a release is published.
+
 If the system Java is only a runtime, use the JDK bundled with Android Studio:
 `JAVA_HOME=/opt/android-studio/jbr ./gradlew assembleDebug`.
 
 ## License and credits
 
 Margo for Android is free software, released under the **GNU Affero General Public License,
-version 3 or later** (see `LICENSE`). PDF rendering and annotation will use
+version 3 or later** (see `LICENSE`). PDF rendering and annotation use
 [MuPDF](https://mupdf.com/) by Artifex (AGPL).
 
 Vibe-coded by Roberto Zamparelli with Claude Opus 5.5.
