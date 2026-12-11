@@ -93,6 +93,46 @@ class PdfView(context: Context) : View(context) {
     }
     private val smooth = Paint(Paint.FILTER_BITMAP_FLAG)
     private val sharp = Paint()
+
+    /**
+     * Dark mode: pages are shown with light and dark swapped but colours kept (like CSS
+     * invert + hue-rotate(180deg)): a yellow highlight stays yellowish, red comments reddish.
+     * Only the screen changes, never the PDF.
+     */
+    var dark = false
+        set(value) {
+            field = value
+            val f = if (value) android.graphics.ColorMatrixColorFilter(darkMatrix()) else null
+            smooth.colorFilter = f
+            sharp.colorFilter = f
+            whitePaint.color = if (value) Color.BLACK else Color.WHITE
+            bgPaint.color = if (value) Color.rgb(0x30, 0x30, 0x30) else Color.rgb(0x80, 0x80, 0x80)
+            invalidate()
+        }
+
+    private fun darkMatrix(): android.graphics.ColorMatrix {
+        val invert = android.graphics.ColorMatrix(
+            floatArrayOf(
+                -1f, 0f, 0f, 0f, 255f,
+                0f, -1f, 0f, 0f, 255f,
+                0f, 0f, -1f, 0f, 255f,
+                0f, 0f, 0f, 1f, 0f,
+            ),
+        )
+        // hue rotation by 180 degrees (the matrix of CSS hue-rotate)
+        val c = -1f
+        val sn = 0f
+        val hue = android.graphics.ColorMatrix(
+            floatArrayOf(
+                0.213f + c * 0.787f - sn * 0.213f, 0.715f - c * 0.715f - sn * 0.715f, 0.072f - c * 0.072f + sn * 0.928f, 0f, 0f,
+                0.213f - c * 0.213f + sn * 0.143f, 0.715f + c * 0.285f + sn * 0.140f, 0.072f - c * 0.072f - sn * 0.283f, 0f, 0f,
+                0.213f - c * 0.213f - sn * 0.787f, 0.715f - c * 0.715f + sn * 0.715f, 0.072f + c * 0.928f + sn * 0.072f, 0f, 0f,
+                0f, 0f, 0f, 1f, 0f,
+            ),
+        )
+        invert.postConcat(hue)
+        return invert
+    }
     private val r = RectF()
     private val src = Rect()
     private val dst = Rect()
