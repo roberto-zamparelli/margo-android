@@ -1367,6 +1367,16 @@ class PdfView(context: Context) : View(context) {
     private var deadChar = 0
 
     /** Keys while typing a comment (desktop: key_press with a session). */
+    /** The printable form of a dead key's accent (grave key + space gives `). */
+    private fun spacingAccent(a: Int): Int = when (a) {
+        0x300, 0x2CB -> '`'.code
+        0x301, 0x2CA -> '\u00B4'.code
+        0x302, 0x2C6 -> '^'.code
+        0x303, 0x2DC -> '~'.code
+        0x308, 0xA8 -> '\u00A8'.code
+        else -> ' '.code
+    }
+
     private fun sessionKey(keyCode: Int, e: KeyEvent): Boolean {
         val s = session ?: return false
         val ctrl = e.isCtrlPressed
@@ -1443,13 +1453,15 @@ class PdfView(context: Context) : View(context) {
                 var u = e.unicodeChar
                 if (u == 0) return keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT
                 if (u and KeyCharacterMap.COMBINING_ACCENT != 0) { // dead key: wait for the letter
-                    deadChar = u and KeyCharacterMap.COMBINING_ACCENT_MASK
-                    return true
-                }
-                if (deadChar != 0) {
-                    val combined = KeyEvent.getDeadChar(deadChar, u)
+                    val acc = u and KeyCharacterMap.COMBINING_ACCENT_MASK
+                    if (deadChar == 0) { deadChar = acc; return true }
+                    u = spacingAccent(deadChar) // the accent key twice: the accent itself
                     deadChar = 0
+                } else if (deadChar != 0) {
+                    val combined = KeyEvent.getDeadChar(deadChar, u)
                     if (combined != 0) u = combined
+                    else if (u == ' '.code) u = spacingAccent(deadChar) // accent + space: the accent
+                    deadChar = 0
                 }
                 val ch = u.toChar()
                 if (ch.isISOControl()) return false
