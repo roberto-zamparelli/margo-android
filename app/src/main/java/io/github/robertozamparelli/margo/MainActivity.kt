@@ -91,6 +91,10 @@ class MainActivity : ComponentActivity() {
     private var markStyle by mutableStateOf(MarkStyle.HIGHLIGHT)
     private var status by mutableStateOf<String?>(null)
     private var canUndo by mutableStateOf(false)
+    private var dirty by mutableStateOf(false)
+    private var saving: kotlinx.coroutines.Job? = null
+    private var offerSaveAs by mutableStateOf(false)
+    private var confirm by mutableStateOf<Triple<String, String, () -> Unit>?>(null)
     private var selection by mutableStateOf<String?>(null) // "comment", "annotation" or null
     private var typing by mutableStateOf(false)
     private var commentColor by mutableIntStateOf(0)
@@ -126,6 +130,68 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val createDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+        val d = pdf
+        if (uri == null || d == null) return@registerForActivityResult
+        pdfView.commitSession()
+        val at = page
+        lifecycleScope.launch {
+            val r = withContext(Dispatchers.IO) { runCatching { d.saveAs(this@MainActivity, uri) } }
+            r.onSuccess {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                    )
+                } catch (_: SecurityException) {
+                }
+                d.markSaved() // nothing is lost if the old file is left now
+                open(uri, at) // go on working on the new file, as the desktop does
+            }.onFailure { toast(it.message ?: "Saving failed") }
+        }
+    }
+
+    private fun refreshEditState() {
+        canUndo = pdf?.canUndo() == true
+        dirty = pdf?.dirty == true
+    }
+
+    /**
+     * Write the annotations into the PDF. [auto]: Margo is going to the background (the
+     * owner chose automatic saving then), so failures only leave a message.
+     */
+    private fun save(auto: Boolean = false): kotlinx.coroutines.Job? {
+        val d = pdf ?: return null
+        if (!d.editable) return null
+        pdfView.commitSession()
+        if (!d.dirty) {
+            if (!auto) status = "No changes to save."
+            return null
+        }
+        saving?.let { if (it.isActive) return it }
+        val at = page
+        return lifecycleScope.launch {
+            if (!auto) status = "Saving…"
+            val r = withContext(Dispatchers.IO) { runCatching { d.save(this@MainActivity) } }
+            r.onSuccess { res ->
+                refreshEditState()
+                status = if (auto) null else "Saved."
+                if (res.reopen && pdf === d) open(d.uri, at) // the file was rewritten whole
+            }.onFailure { e ->
+                refreshEditState()
+                val noPerm = (e as? PdfDocument.SaveException)?.noPermission == true
+                status = if (noPerm) "Not saved: Margo may not write into this file. Save makes a copy."
+                else (e.message ?: "Saving failed")
+                if (noPerm && !auto) offerSaveAs = true
+                else if (!auto) toast(e.message ?: "Saving failed")
+            }
+        }.also { saving = it }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (pdf?.dirty == true || typing) save(auto = true)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -146,7 +212,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onEdited() {
-                    canUndo = pdf?.canUndo() == true
+                    refreshEditState()
                 }
 
                 override fun onSelectionChanged(kind: String?) {
@@ -157,7 +223,11 @@ class MainActivity : ComponentActivity() {
                 override fun onSessionChanged(active: Boolean) {
                     typing = active
                     if (active) syncCommentColor()
-                    canUndo = pdf?.canUndo() == true
+                    refreshEditState()
+                }
+
+                override fun onConfirm(title: String, message: String, yes: () -> Unit) {
+                    confirm = Triple(title, message, yes)
                 }
 
                 override fun onExternalLink(uri: String) {
@@ -183,9 +253,11 @@ class MainActivity : ComponentActivity() {
         if (intent?.action == Intent.ACTION_VIEW) intent.data?.let { open(it) }
     }
 
-    private fun open(uri: Uri) {
+    private fun open(uri: Uri, goTo: Int = 0) {
         loading = true
         lifecycleScope.launch {
+            saving?.join()
+            if (pdf?.dirty == true) save(auto = true)?.join() // as when leaving the app
             val result = withContext(Dispatchers.IO) { runCatching { PdfDocument.open(this@MainActivity, uri) } }
             loading = false
             result.onSuccess { d ->
@@ -194,7 +266,8 @@ class MainActivity : ComponentActivity() {
                 page = 0
                 pdfView.setDocument(d)
                 syncPen()
-                canUndo = false
+                refreshEditState()
+                if (goTo > 0) pdfView.goToPage(goTo)
                 status = null
                 old?.close()
             }.onFailure { e ->
@@ -302,11 +375,21 @@ class MainActivity : ComponentActivity() {
             askPage = true
             return true
         }
+        if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_S) {
+            if (event.isShiftPressed) saveAs() else save()
+            return true
+        }
         if (event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_O) {
             openDocument.launch(arrayOf("application/pdf"))
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun saveAs() {
+        val d = pdf ?: return
+        offerSaveAs = false
+        createDocument.launch(d.name.removeSuffix(".pdf").removeSuffix(".PDF") + "-annotated.pdf")
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
@@ -344,6 +427,22 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (askPage) GoToPageDialog()
+            confirm?.let { (title, msg, yes) ->
+                AlertDialog(
+                    onDismissRequest = { confirm = null },
+                    title = { Text(title) },
+                    text = { Text(msg) },
+                    confirmButton = { TextButton(onClick = { confirm = null; yes() }) { Text("Yes") } },
+                    dismissButton = { TextButton(onClick = { confirm = null }) { Text("No") } },
+                )
+            }
+            if (offerSaveAs) AlertDialog(
+                onDismissRequest = { offerSaveAs = false },
+                title = { Text("Cannot save into this file") },
+                text = { Text("Margo was not allowed to write into ${pdf?.name}. Save a copy with your annotations?") },
+                confirmButton = { TextButton(onClick = { saveAs() }) { Text("Save a copy…") } },
+                dismissButton = { TextButton(onClick = { offerSaveAs = false }) { Text("Cancel") } },
+            )
         }
     }
 
@@ -364,7 +463,7 @@ class MainActivity : ComponentActivity() {
             }
             Spacer(Modifier.width(8.dp))
             Text(
-                d?.name ?: "",
+                (d?.name ?: "") + if (dirty) " *" else "",
                 Modifier.weight(1f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -382,6 +481,7 @@ class MainActivity : ComponentActivity() {
                     ) { Text(t.label) }
                 }
                 Spacer(Modifier.width(16.dp))
+                TextButton(onClick = { save() }, enabled = dirty || typing) { Text("Save") }
                 TextButton(onClick = { undo() }, enabled = canUndo) { Text("Undo") }
                 TextButton(onClick = { askPage = true }) { Text("${page + 1} / ${d.pageCount}") }
                 TextButton(onClick = { pdfView.fitWidth() }) { Text("Fit width") }

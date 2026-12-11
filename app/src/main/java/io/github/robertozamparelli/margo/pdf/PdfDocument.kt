@@ -48,8 +48,8 @@ class LinkTarget(val page: Int, val x: Float, val y: Float)
  * thread in parallel (that is how the tile renderer uses them).
  */
 class PdfDocument private constructor(
-    private val doc: Document,
-    private val pfd: ParcelFileDescriptor?,
+    private var doc: Document,
+    private var pfd: ParcelFileDescriptor?,
     val name: String,
     val uri: Uri,
 ) {
@@ -79,20 +79,82 @@ class PdfDocument private constructor(
     private val texts = LruCache<Int, PageText>(16)
 
     /** Null for documents that are not PDF (they can be read but not annotated). */
-    private val pdf: PDFDocument? = if (doc.isPDF) doc.asPDF() else null
+    private var pdf: PDFDocument? = if (doc.isPDF) doc.asPDF() else null
 
-    /** Pages changed by each undoable operation, newest last. */
-    private val undoPages = ArrayList<Int>()
+    // Undo works as on the desktop: each step says which annotations to take away and which
+    // to re-create from a snapshot of their data. (MuPDF's own journal cannot undo past a
+    // save, so it is not used.)
+    private sealed class Snap(var xref: Int)
+    private class CommentSnap(val data: CommentData, xref: Int) : Snap(xref)
+    private class MarkSnap(val type: Int, val quads: Array<Quad>, val color: FloatArray, xref: Int) : Snap(xref)
+    private class InkSnap(val strokes: Array<Array<Point>>, val color: FloatArray, val width: Float, xref: Int) : Snap(xref)
+    private class LineSnap(val a: Point, val b: Point, val color: FloatArray, val width: Float, xref: Int) : Snap(xref)
+
+    private class Step(val page: Int, val remove: MutableList<Int>, val restore: List<Snap>)
+
+    private val undoSteps = ArrayList<Step>()
+
+    /** undoSteps.size when last saved; -1 once undo has gone below it (as on the desktop). */
+    private var savedSteps = 0
+
+    /** Changes not yet written into the file. */
+    val dirty: Boolean get() = synchronized(lock) { undoSteps.size != savedSteps }
+
+    private fun push(page: Int, remove: List<Int> = emptyList(), restore: List<Snap> = emptyList()) {
+        undoSteps.add(Step(page, remove.toMutableList(), restore))
+    }
+
+    /** An annotation re-created by undo has a new object number: steps must use it. */
+    private fun remap(old: Int, new: Int) {
+        for (st in undoSteps) for (i in st.remove.indices) if (st.remove[i] == old) st.remove[i] = new
+    }
+
+    /** What is needed to re-create an annotation made by Margo; null for others' annotations. */
+    private fun snapshot(a: PDFAnnotation): Snap? {
+        val x = a.getObject().asIndirect()
+        val color = a.color ?: FloatArray(3)
+        val w = a.borderWidth.let { if (it <= 0f) Style.INK_WIDTH else it }
+        return when (a.type) {
+            PDFAnnotation.TYPE_FREE_TEXT -> margoData(a)?.let { CommentData.parse(it) }?.let { CommentSnap(it, x) }
+            PDFAnnotation.TYPE_HIGHLIGHT, PDFAnnotation.TYPE_UNDERLINE, PDFAnnotation.TYPE_STRIKE_OUT,
+            PDFAnnotation.TYPE_SQUIGGLY -> MarkSnap(a.type, a.quadPoints, color, x)
+            PDFAnnotation.TYPE_INK -> InkSnap(a.inkList, color, w, x)
+            PDFAnnotation.TYPE_LINE -> a.line.takeIf { it.size >= 2 }?.let { LineSnap(it[0], it[1], color, w, x) }
+            else -> null
+        }
+    }
+
+    /** Write a snapshot back onto the page; returns the new object number. */
+    private fun recreate(p: PDFPage, page: Int, sn: Snap): Int? = when (sn) {
+        is CommentSnap -> {
+            val c = sn.data
+            val lay = c.lines?.let { Layout(c.fs, it, c.marks, emptyList(), emptyList(), emptyMap()) }
+                ?: freeSpaceOf(p, c.rect).fit(c.text)
+                ?: Layout(c.fs, emptyList(), emptyList(), emptyList(), emptyList(), emptyMap())
+            writeComment(p, page, c.rect, c.text, lay, c.color, c.anchor, c.leader)
+        }
+        is MarkSnap -> p.createAnnotation(sn.type).also { it.quadPoints = sn.quads; finish(it, sn.color) }.getObject().asIndirect()
+        is InkSnap -> p.createAnnotation(PDFAnnotation.TYPE_INK).also {
+            it.setInkList(sn.strokes); it.borderWidth = sn.width; finish(it, sn.color)
+        }.getObject().asIndirect()
+        is LineSnap -> p.createAnnotation(PDFAnnotation.TYPE_LINE).also {
+            it.setLine(sn.a, sn.b); it.borderWidth = sn.width; finish(it, sn.color)
+        }.getObject().asIndirect()
+    }
+
+    private fun restoreAll(p: PDFPage, page: Int, snaps: List<Snap>) {
+        for (sn in snaps) {
+            val nx = recreate(p, page, sn) ?: continue
+            remap(sn.xref, nx)
+            sn.xref = nx
+        }
+    }
 
     /** Author written into new annotations (/T); empty = none. */
     var author: String = ""
 
     val editable: Boolean get() = pdf != null
 
-    init {
-        // MuPDF's journal records every change, which gives us undo.
-        pdf?.enableJournal()
-    }
 
     /** Characters of the page, for marking. */
     fun pageText(page: Int): PageText? = synchronized(lock) {
@@ -115,19 +177,15 @@ class PdfDocument private constructor(
         }
     }
 
-    /** Run [block] on [page] as one undoable operation; the page must be redrawn afterwards. */
-    private fun edit(page: Int, label: String, block: (PDFPage) -> Unit): Boolean = synchronized(lock) {
-        val d = pdf ?: return false
-        if (closed) return false
+    /**
+     * Add annotations to [page] as one undoable step: [block] returns the object numbers it
+     * created. The page must be redrawn afterwards.
+     */
+    private fun edit(page: Int, block: (PDFPage) -> List<Int>): Boolean = synchronized(lock) {
+        if (pdf == null || closed) return false
         val p = doc.loadPage(page) as PDFPage
         try {
-            d.beginOperation(label)
-            try {
-                block(p)
-            } finally {
-                d.endOperation()
-            }
-            undoPages.add(page)
+            push(page, remove = block(p))
         } finally {
             changed(page)
             p.destroy()
@@ -135,15 +193,16 @@ class PdfDocument private constructor(
         true
     }
 
-    private fun finish(a: PDFAnnotation, rgb: FloatArray) {
+    private fun finish(a: PDFAnnotation, rgb: FloatArray): List<Int> {
         a.setColor(rgb)
         if (author.isNotEmpty()) a.author = author
         a.update()
+        return listOf(a.getObject().asIndirect())
     }
 
     /** Freehand stroke: points x0, y0, x1, y1... in page coordinates. */
     fun addInk(page: Int, pts: FloatArray, n: Int, rgb: FloatArray, width: Float = Style.INK_WIDTH) =
-        edit(page, "Draw") { p ->
+        edit(page) { p ->
             val a = p.createAnnotation(PDFAnnotation.TYPE_INK)
             a.addInkList(Array(n / 2) { Point(pts[2 * it], pts[2 * it + 1]) })
             a.borderWidth = width
@@ -151,7 +210,7 @@ class PdfDocument private constructor(
         }
 
     fun addLine(page: Int, x0: Float, y0: Float, x1: Float, y1: Float, rgb: FloatArray, width: Float = Style.INK_WIDTH) =
-        edit(page, "Draw line") { p ->
+        edit(page) { p ->
             val a = p.createAnnotation(PDFAnnotation.TYPE_LINE)
             a.setLine(Point(x0, y0), Point(x1, y1))
             a.borderWidth = width
@@ -160,7 +219,7 @@ class PdfDocument private constructor(
 
     /** Text markup over [rects] (one per line). Highlights are made paler, as on the desktop. */
     fun addMarkup(page: Int, style: MarkStyle, rects: List<RectF>, rgb: FloatArray) =
-        edit(page, style.label) { p ->
+        edit(page) { p ->
             val a = p.createAnnotation(
                 when (style) {
                     MarkStyle.HIGHLIGHT -> PDFAnnotation.TYPE_HIGHLIGHT
@@ -176,18 +235,22 @@ class PdfDocument private constructor(
 
     /** Undo the last change; returns the page it was on, or null if there is nothing to undo. */
     fun undo(): Int? = synchronized(lock) {
-        val d = pdf ?: return null
-        if (closed || openEdit >= 0 || !d.canUndo()) return null
-        d.undo()
-        val page = undoPages.removeLastOrNull()
-        if (page != null) changed(page) else {
-            lists.evictAll(); annotCache.clear(); texts.evictAll()
+        if (pdf == null || closed || openEdit >= 0) return null
+        val st = undoSteps.removeLastOrNull() ?: return null
+        if (undoSteps.size < savedSteps) savedSteps = -1 // the file now differs from every undo state
+        val p = doc.loadPage(st.page) as PDFPage
+        try {
+            for (x in st.remove) removeAnnot(p, x)
+            restoreAll(p, st.page, st.restore)
+        } finally {
+            changed(st.page)
+            p.destroy()
         }
-        page ?: 0
+        st.page
     }
 
-    // While a comment is being edited its operation is open; Undo then cancels the edit.
-    fun canUndo(): Boolean = synchronized(lock) { !closed && (openEdit >= 0 || pdf?.canUndo() == true) }
+    // While a comment is being edited, Undo cancels the edit.
+    fun canUndo(): Boolean = synchronized(lock) { !closed && (openEdit >= 0 || undoSteps.isNotEmpty()) }
 
     // ---- annotations: list, hit test ---------------------------------------------------
 
@@ -348,12 +411,12 @@ class PdfDocument private constructor(
      */
     private fun writeComment(
         p: PDFPage, page: Int, rect: Box, text: String, lay: Layout, color: DoubleArray,
-        anchor: Pair<Double, Double>?,
+        anchor: Pair<Double, Double>?, storedLeader: List<Pair<Double, Double>>? = null,
     ): Int {
         val d = pdf!!
         val box = if (anchor != null) textBox(lay) else null
-        var leader: List<Pair<Double, Double>>? = null
-        if (box != null) {
+        var leader: List<Pair<Double, Double>>? = storedLeader // undo: the line as it was
+        if (box != null && leader == null) {
             val m = mask(p, null, InkMap.S)
             leader = routeLeader(InkMap(m.occ, m.w, m.h), anchor!!.first, anchor.second, box)
         }
@@ -454,12 +517,37 @@ class PdfDocument private constructor(
     /** A new comment. Returns its object number, or null. */
     fun addComment(page: Int, rect: Box, text: String, lay: Layout, color: DoubleArray, anchor: Pair<Double, Double>?): Int? {
         var xref: Int? = null
-        edit(page, "Comment") { p -> xref = writeComment(p, page, rect, text, lay, color, anchor) }
+        edit(page) { p -> listOf(writeComment(p, page, rect, text, lay, color, anchor).also { xref = it }) }
         return xref
     }
 
+    /** Can deleting this annotation be undone? (Only annotations made by Margo, as on the desktop.) */
+    fun undoableDelete(page: Int, xref: Int): Boolean = synchronized(lock) {
+        if (closed) return false
+        val p = doc.loadPage(page) as PDFPage
+        try {
+            findAnnot(p, xref)?.let { snapshot(it) } != null
+        } finally {
+            p.destroy()
+        }
+    }
+
     /** Delete any annotation (and a comment's leader). */
-    fun deleteAnnot(page: Int, xref: Int) = edit(page, "Delete") { p -> removeAnnot(p, xref) }
+    fun deleteAnnot(page: Int, xref: Int): Boolean = synchronized(lock) {
+        if (pdf == null || closed) return false
+        val p = doc.loadPage(page) as PDFPage
+        try {
+            val a = findAnnot(p, xref) ?: return false
+            val sn = snapshot(a)
+            removeAnnot(p, xref)
+            if (sn != null) push(page, restore = listOf(sn))
+            else savedSteps = -1 // cannot be undone; the file now differs
+        } finally {
+            changed(page)
+            p.destroy()
+        }
+        true
+    }
 
     /** Result of moving / recolouring a comment: the new object number, or why it failed. */
     class Rewrite(val xref: Int?, val error: String?)
@@ -481,17 +569,16 @@ class PdfDocument private constructor(
             val sx = maxOf(0.0, pr.left - r.x0) - maxOf(0.0, r.x1 - pr.right)
             val sy = maxOf(0.0, pr.top - r.y0) - maxOf(0.0, r.y1 - pr.bottom)
             r = r.offset(sx, sy)
-            d.beginOperation(if (color != null) "Comment colour" else "Move comment")
+            val sn = CommentSnap(data, xref)
             removeAnnot(p, xref)
             val lay = freeSpaceOf(p, r).fit(data.text)
             if (lay == null) {
-                d.abandonOperation()
+                restoreAll(p, page, listOf(sn)) // put it back as it was
                 changed(page)
-                return Rewrite(null, "Not enough white space for this comment.")
+                return Rewrite(sn.xref, "Not enough white space for this comment.")
             }
             val nx = writeComment(p, page, r, data.text, lay, color ?: data.color, data.anchor)
-            d.endOperation()
-            undoPages.add(page)
+            push(page, remove = listOf(nx), restore = listOf(sn))
             changed(page)
             Rewrite(nx, null)
         } finally {
@@ -499,9 +586,10 @@ class PdfDocument private constructor(
         }
     }
 
-    // An edit of an existing comment is one undoable operation, open while the user types:
+    // An edit of an existing comment is one undoable step, open while the user types:
     // the comment is removed when editing starts and written again when it ends.
     private var openEdit = -1
+    private var editSnap: CommentSnap? = null
 
     /** Start editing comment [xref]: it is taken off the page; returns its data. */
     fun beginCommentEdit(page: Int, xref: Int): CommentData? = synchronized(lock) {
@@ -511,7 +599,7 @@ class PdfDocument private constructor(
         try {
             val a = findAnnot(p, xref) ?: return null
             val data = margoData(a)?.let { CommentData.parse(it) } ?: return null
-            d.beginOperation("Edit comment")
+            editSnap = CommentSnap(data, xref)
             removeAnnot(p, xref)
             openEdit = page
             changed(page)
@@ -531,12 +619,11 @@ class PdfDocument private constructor(
             return if (text.isNotBlank() && lay != null) addComment(page, rect, text, lay, color, anchor) else null
         }
         return synchronized(lock) {
-            val d = pdf!!
             val p = doc.loadPage(page) as PDFPage
             try {
                 val x = if (text.isNotBlank() && lay != null) writeComment(p, page, rect, text, lay, color, anchor) else null
-                d.endOperation()
-                undoPages.add(page)
+                push(page, remove = listOfNotNull(x), restore = listOfNotNull(editSnap))
+                editSnap = null
                 x
             } finally {
                 openEdit = -1
@@ -547,15 +634,179 @@ class PdfDocument private constructor(
     }
 
     /** Give up editing: the comment goes back as it was. */
-    fun cancelCommentEdit() = synchronized(lock) {
+    fun cancelCommentEdit(): Unit = synchronized(lock) {
         if (openEdit < 0) return
-        pdf?.abandonOperation()
-        changed(openEdit)
-        openEdit = -1
+        val page = openEdit
+        val p = doc.loadPage(page) as PDFPage
+        try {
+            editSnap?.let { restoreAll(p, page, listOf(it)) }
+        } finally {
+            editSnap = null
+            openEdit = -1
+            changed(page)
+            p.destroy()
+        }
     }
 
     /** Debug builds: write a full copy, to check the annotations on the desktop. */
     fun saveCopy(path: String) = synchronized(lock) { pdf?.save(path, "") }
+
+    /** Why saving failed: [noPermission] = Margo may not write that file (offer "Save as"). */
+    class SaveException(msg: String, val noPermission: Boolean = false) : IOException(msg)
+
+    /**
+     * Write the changes into the file, keeping the original safe:
+     *  1. the file is copied into the app's cache and MuPDF appends the changes to the copy
+     *     (an incremental update, as the desktop does: the original bytes stay untouched);
+     *  2. the copy is opened again as a check;
+     *  3. only the new tail is appended to the real file; if that fails, the file is cut
+     *     back to its original length.
+     * Files MuPDF cannot update incrementally (e.g. damaged ones) are rewritten whole; the
+     * document must then be reopened ([SaveResult.reopen]). Slow: call off the main thread.
+     */
+    fun save(context: Context): SaveResult = synchronized(lock) {
+        val d = pdf ?: throw SaveException("This document cannot be annotated.")
+        if (closed) throw SaveException("The document is closed.")
+        if (openEdit >= 0) throw SaveException("A comment is being edited.")
+        val cr = context.contentResolver
+        val tmp = File(context.cacheDir, "margo-save.pdf")
+        val incremental = d.canBeSavedIncrementally()
+        val origLen: Long
+        try {
+            origLen = cr.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1
+            if (incremental) {
+                (cr.openInputStream(uri) ?: throw IOException("cannot read the file")).use { input ->
+                    tmp.outputStream().use { input.copyTo(it) }
+                }
+                if (origLen >= 0 && tmp.length() != origLen) throw IOException("the file could not be read whole")
+                d.save(tmp.absolutePath, "incremental")
+            } else {
+                d.save(tmp.absolutePath, "garbage=1,compress")
+            }
+            // Check the result before touching the real file.
+            val check = Document.openDocument(tmp.absolutePath)
+            try {
+                if (check.countPages() != pageCount) throw IOException("the saved copy is damaged")
+            } finally {
+                check.destroy()
+            }
+        } catch (e: IOException) {
+            tmp.delete()
+            throw SaveException("Saving failed (${e.message}); the file was not changed.")
+        } catch (e: RuntimeException) {
+            tmp.delete()
+            throw SaveException("Saving failed (${e.message}); the file was not changed.")
+        }
+        try {
+            if (incremental && origLen >= 0 && appendTail(context, tmp, origLen)) {
+                // done: only the new bytes were written
+            } else {
+                writeWhole(context, tmp)
+            }
+        } catch (e: SecurityException) {
+            tmp.delete()
+            throw SaveException("Margo may not write into this file.", noPermission = true)
+        } catch (e: java.io.FileNotFoundException) {
+            tmp.delete()
+            throw SaveException("Margo may not write into this file.", noPermission = true)
+        }
+        tmp.delete()
+        savedSteps = undoSteps.size
+        // Read the document again from the file just written. MuPDF 1.28 otherwise writes the
+        // next incremental update at the file's old end, over this one. Object numbers do not
+        // change, so the undo steps stay valid.
+        reopenLocked(context)
+        SaveResult(reopen = false)
+    }
+
+    private fun reopenLocked(context: Context) {
+        val (nd, npfd) = try {
+            openRaw(context, uri)
+        } catch (e: Exception) {
+            throw SaveException("Saved, but the file could not be read again (${e.message}): close and reopen it before saving again.")
+        }
+        val od = doc
+        val opfd = pfd
+        doc = nd
+        pfd = npfd
+        pdf = if (nd.isPDF) nd.asPDF() else null
+        lists.evictAll(); annotCache.clear(); texts.evictAll(); links.clear()
+        od.destroy()
+        try {
+            opfd?.close()
+        } catch (_: IOException) {
+        }
+    }
+
+    class SaveResult(val reopen: Boolean)
+
+    /** The changes are safe elsewhere ("Save as"): do not save them into this file. */
+    fun markSaved() = synchronized(lock) { savedSteps = undoSteps.size }
+
+    /**
+     * Append tmp[origLen..] to the file. Returns false if the provider cannot open the file
+     * for random access (the caller then rewrites it whole); throws if writing failed.
+     */
+    private fun appendTail(context: Context, tmp: File, origLen: Long): Boolean {
+        val out = try {
+            context.contentResolver.openFileDescriptor(uri, "rw")
+        } catch (e: IllegalArgumentException) {
+            null // mode not supported
+        } catch (e: UnsupportedOperationException) {
+            null
+        } ?: return false
+        out.use { fd ->
+            java.io.FileOutputStream(fd.fileDescriptor).channel.use { ch ->
+                if (ch.size() != origLen) throw SaveException("The file was changed by another app; it was not overwritten.")
+                try {
+                    java.io.FileInputStream(tmp).channel.use { src ->
+                        var pos = origLen
+                        val end = src.size()
+                        while (pos < end) pos += src.transferTo(pos, end - pos, ch.position(pos))
+                    }
+                    ch.force(true)
+                } catch (e: IOException) {
+                    try {
+                        ch.truncate(origLen) // back to the original
+                    } catch (_: IOException) {
+                    }
+                    throw SaveException("Writing the file failed (${e.message}); it was left as it was.")
+                }
+            }
+        }
+        return true
+    }
+
+    /** Replace the file's content with [tmp]. If this fails the copy is kept in the cache. */
+    private fun writeWhole(context: Context, tmp: File) {
+        try {
+            (context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("cannot write")).use { out ->
+                tmp.inputStream().use { it.copyTo(out) }
+            }
+        } catch (e: IOException) {
+            val keep = File(context.getExternalFilesDir(null) ?: context.filesDir, "unsaved-$name")
+            tmp.copyTo(keep, overwrite = true)
+            throw SaveException("Writing the file failed (${e.message}). A copy with your annotations is in ${keep.absolutePath}.")
+        }
+    }
+
+    /** Write a complete new file to [target] ("Save as"). */
+    fun saveAs(context: Context, target: Uri) = synchronized(lock) {
+        val d = pdf ?: throw SaveException("This document cannot be annotated.")
+        val tmp = File(context.cacheDir, "margo-save.pdf")
+        try {
+            d.save(tmp.absolutePath, "garbage=1,compress")
+            (context.contentResolver.openOutputStream(target, "wt") ?: throw IOException("cannot write")).use { out ->
+                tmp.inputStream().use { it.copyTo(out) }
+            }
+        } catch (e: IOException) {
+            throw SaveException("Saving failed: ${e.message}")
+        } catch (e: RuntimeException) {
+            throw SaveException("Saving failed: ${e.message}")
+        } finally {
+            tmp.delete()
+        }
+    }
 
     /** The page's display list (content + annotations), or null if it cannot be loaded. */
     fun displayList(page: Int): DisplayList? = synchronized(lock) {
@@ -625,6 +876,18 @@ class PdfDocument private constructor(
         /** Open [uri]; slow (reads every page's size), call off the main thread. */
         fun open(context: Context, uri: Uri): PdfDocument {
             val name = displayName(context, uri)
+            val (doc, keep) = openRaw(context, uri)
+            if (doc.needsPassword()) {
+                doc.destroy()
+                keep?.close()
+                throw PasswordException()
+            }
+            return PdfDocument(doc, keep, name, uri)
+        }
+
+        /** The MuPDF document and the file descriptor it reads (null if it reads a copy). */
+        private fun openRaw(context: Context, uri: Uri): Pair<Document, ParcelFileDescriptor?> {
+            val name = displayName(context, uri)
             val pfd = context.contentResolver.openFileDescriptor(uri, "r")
                 ?: throw IOException("Cannot open $name")
             var stream: FdInputStream? = null
@@ -645,12 +908,7 @@ class PdfDocument private constructor(
                 keep = null
                 doc = Document.openDocument(copy.absolutePath)
             }
-            if (doc.needsPassword()) {
-                doc.destroy()
-                keep?.close()
-                throw PasswordException()
-            }
-            return PdfDocument(doc, keep, name, uri)
+            return doc to keep
         }
 
         private fun displayName(context: Context, uri: Uri): String {

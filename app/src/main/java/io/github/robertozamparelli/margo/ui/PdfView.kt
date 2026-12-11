@@ -58,6 +58,8 @@ class PdfView(context: Context) : View(context) {
         fun onSelectionChanged(kind: String?)
         /** A comment is being typed (true) or no longer (false). */
         fun onSessionChanged(active: Boolean)
+        /** Ask the user; [yes] runs if they agree. */
+        fun onConfirm(title: String, message: String, yes: () -> Unit)
     }
 
     var listener: Listener? = null
@@ -1344,12 +1346,20 @@ class PdfView(context: Context) : View(context) {
         if (selPage < 0) return
         val page = selPage
         val xref = selXref
-        clearSelection()
-        if (d.deleteAnnot(page, xref)) {
-            renderer?.pageChanged(page)
-            listener?.onEdited()
-            listener?.onStatus("Deleted (Undo brings it back).")
+        val undoable = d.undoableDelete(page, xref)
+        fun go() {
+            clearSelection()
+            if (d.deleteAnnot(page, xref)) {
+                renderer?.pageChanged(page)
+                listener?.onEdited()
+                listener?.onStatus(if (undoable) "Deleted (Undo brings it back)." else "Deleted.")
+            }
         }
+        if (undoable) go()
+        else listener?.onConfirm(
+            "Delete annotation",
+            "This annotation was not made with Margo, so deleting it cannot be undone. Delete it anyway?",
+        ) { go() }
     }
 
     private fun selectionKey(keyCode: Int): Boolean {
@@ -1774,24 +1784,29 @@ class PdfView(context: Context) : View(context) {
 
     // ---- keyboard ------------------------------------------------------------------
 
-    // While a comment is being typed, keys from a physical keyboard are taken here, before
-    // the input method sees them. On this tablet the system switches input methods when
-    // typing starts after a pen touch (pen handwriting -> normal keyboard), and keys sent
-    // during the switch were lost or held back for minutes. The on-screen keyboard is not
-    // affected: it talks to [onCreateInputConnection].
+    // Keys from a physical keyboard are taken here, before the input method sees them, and
+    // sent through the window as if there were no input method (to this view, then to the
+    // activity's shortcuts). On this tablet the system switches input methods when typing
+    // starts after a pen touch (pen handwriting -> normal keyboard): keys sent during the
+    // switch were lost or held back for minutes, and the input methods also swallowed
+    // shortcuts such as Ctrl+S. The on-screen keyboard is not affected: it talks to
+    // [onCreateInputConnection].
     private val preImeDown = HashSet<Int>()
 
     override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
         if (io.github.robertozamparelli.margo.BuildConfig.DEBUG) android.util.Log.d("MargoKey", "preIme $event unicode=${event.unicodeChar}")
         val keyboard = event.source == 0 || // 0: injected with adb
             (event.source and android.view.InputDevice.SOURCE_KEYBOARD) == android.view.InputDevice.SOURCE_KEYBOARD
-        if (session != null && keyboard && !event.isSystem && event.flags and KeyEvent.FLAG_SOFT_KEYBOARD == 0) {
+        if (doc != null && keyboard && !event.isSystem && event.flags and KeyEvent.FLAG_SOFT_KEYBOARD == 0) {
             when (event.action) {
-                KeyEvent.ACTION_DOWN -> if (onKeyDown(event.keyCode, event)) {
+                KeyEvent.ACTION_DOWN -> if (rootView.dispatchKeyEvent(event)) {
                     preImeDown.add(event.keyCode)
                     return true
                 }
-                KeyEvent.ACTION_UP -> if (preImeDown.remove(event.keyCode)) return true
+                KeyEvent.ACTION_UP -> if (preImeDown.remove(event.keyCode)) {
+                    rootView.dispatchKeyEvent(event)
+                    return true
+                }
             }
         }
         return super.dispatchKeyEventPreIme(event)
