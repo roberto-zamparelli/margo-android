@@ -28,6 +28,15 @@ const val MIN_SLOT_EM = 5.0       // ignore white gaps narrower than 5 x font si
 const val MASK_SCALE = 4          // pixels per pt for white-space detection
 const val INK_THRESHOLD = 242     // a pixel is "occupied" if any of R, G, B is below this
 
+// Android only (not in margo.py): writing between the lines of the text. When a rectangle
+// has no white space by the rules above, a zoomed-in view may use a thinner clearance and
+// fonts below 4 pt; a comment smaller than COMMENT_MIN_FS is such a "tight" comment.
+const val TIGHT_PAD = 0.3         // clearance around page content (pt)
+const val TIGHT_MIN_FS = 1.5      // smallest font size at any zoom
+const val TIGHT_MAX_FS = COMMENT_MIN_FS - COMMENT_FS_STEP
+const val TIGHT_BOX_PAD = 0.3     // box around an anchored tight comment
+const val TIGHT_READABLE_DP = 8.0 // font size on screen, in dp, below which a tight comment is not offered
+
 /** A rectangle in page coordinates (points, y down), in doubles like PyMuPDF's. */
 data class Box(val x0: Double, val y0: Double, val x1: Double, val y1: Double) {
     val width get() = x1 - x0
@@ -98,12 +107,15 @@ class FreeSpace(
     /** page coordinates of pixel (0, 0) */
     private val ox: Double,
     private val oy: Double,
+    pad: Double = COMMENT_PAD,
+    val minFs: Double = COMMENT_MIN_FS,
+    val maxFs: Double = COMMENT_MAX_FS,
 ) {
     private val cum: Array<IntArray> // column-wise prefix sums of the dilated mask
     private val regionCache = HashMap<Long, List<List<Slot>>>()
 
     init {
-        val occ = dilate(occupied, w, h, ceil(COMMENT_PAD * MASK_SCALE).toInt())
+        val occ = dilate(occupied, w, h, ceil(pad * MASK_SCALE - 1e-9).toInt())
         cum = Array(h + 1) { IntArray(w) }
         for (y in 0 until h) {
             val prev = cum[y]
@@ -275,10 +287,13 @@ class FreeSpace(
         return Layout(fs, lines, marks, slots.map { Slot(it.y, it.x0, it.x1) }, pieces, nlStarts) to fits
     }
 
-    /** Largest font size at which [text] fits (null: it does not fit even at 4 pt). */
+    /** Whether any text at all fits (at the smallest font size). */
+    fun hasRoom() = regions(minFs).isNotEmpty()
+
+    /** Largest font size at which [text] fits (null: it does not fit even at [minFs]). */
     fun fit(text: String): Layout? {
-        val n = Math.round((COMMENT_MAX_FS - COMMENT_MIN_FS) / COMMENT_FS_STEP).toInt() + 1
-        fun size(j: Int) = COMMENT_MIN_FS + j * COMMENT_FS_STEP
+        val n = floor((maxFs - minFs) / COMMENT_FS_STEP + 1e-9).toInt() + 1
+        fun size(j: Int) = minFs + j * COMMENT_FS_STEP
         fun attempt(j: Int): Layout? = flow(text, size(j)).let { (lay, ok) -> if (ok) lay else null }
 
         attempt(n - 1)?.let { return it }
@@ -343,5 +358,6 @@ fun textBox(lay: Layout): Box? {
         val q = Box(t.x, t.b - lay.fs * 0.8, t.x + Helv.width(t.text, lay.fs), t.b + lay.fs * 0.25)
         r = r?.union(q) ?: q
     }
-    return r?.let { Box(it.x0 - BOX_PAD, it.y0 - BOX_PAD, it.x1 + BOX_PAD, it.y1 + BOX_PAD) }
+    val pad = if (lay.fs < COMMENT_MIN_FS) TIGHT_BOX_PAD else BOX_PAD
+    return r?.let { Box(it.x0 - pad, it.y0 - pad, it.x1 + pad, it.y1 + pad) }
 }

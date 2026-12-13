@@ -16,6 +16,11 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.OverScroller
 import io.github.robertozamparelli.margo.comment.Box
+import io.github.robertozamparelli.margo.comment.COMMENT_MAX_FS
+import io.github.robertozamparelli.margo.comment.TIGHT_MAX_FS
+import io.github.robertozamparelli.margo.comment.TIGHT_MIN_FS
+import io.github.robertozamparelli.margo.comment.TIGHT_PAD
+import io.github.robertozamparelli.margo.comment.TIGHT_READABLE_DP
 import io.github.robertozamparelli.margo.comment.COMMENT_COLORS
 import io.github.robertozamparelli.margo.comment.FreeSpace
 import io.github.robertozamparelli.margo.comment.Helv
@@ -66,6 +71,9 @@ class PdfView(context: Context) : View(context) {
 
         /** Text was selected ([summary] for the status line) or the selection cleared (null). */
         fun onTextSelection(summary: String?)
+
+        /** An arrow point waits for its comment rectangle (true) or no longer (false). */
+        fun onArrowPending(pending: Boolean) {}
     }
 
     var listener: Listener? = null
@@ -382,8 +390,35 @@ class PdfView(context: Context) : View(context) {
         offY = topDoc * scale
         offX = leftDoc * scale
         clamp()
+        // the on-screen keyboard shrinks the view from below: keep the comment being typed in sight
+        if (session != null) keepSessionVisible()
         level = 0
         settle()
+    }
+
+    /**
+     * Scroll so that the comment being typed is visible above the keyboard: its whole
+     * rectangle if it fits on screen, otherwise at least the line with the cursor.
+     */
+    private fun keepSessionVisible() {
+        val s = session ?: return
+        if (doc == null || height == 0) return
+        val m = 16 * resources.displayMetrics.density
+        val top = sy(s.page, s.rect.y0)
+        val bottom = sy(s.page, s.rect.y1)
+        if (bottom > height - m) offY += min(bottom - (height - m), top - m).coerceAtLeast(0f)
+        else if (top < m) offY += top - m
+        clamp()
+        val c = s.carets.getOrNull(s.cur)
+        val fs = s.layout?.fs ?: 0.0
+        if (c != null) {
+            val cTop = sy(s.page, c.second - fs)
+            val cBottom = sy(s.page, c.second + fs * 0.4)
+            if (cBottom > height - m) offY += cBottom - (height - m)
+            else if (cTop < m) offY += cTop - m
+            clamp()
+        }
+        invalidate()
     }
 
     // ---- drawing -------------------------------------------------------------------
@@ -1329,6 +1364,19 @@ class PdfView(context: Context) : View(context) {
     private var session: Session? = null
     private var cdrag: CDrag? = null
     private var pendingAnchor: Triple<Int, Double, Double>? = null // page, x, y: the arrow's point
+        set(v) {
+            val was = field != null
+            field = v
+            if (was != (v != null)) listener?.onArrowPending(v != null)
+        }
+
+    /** Drop the arrow point waiting for its rectangle (the toolbar's Cancel arrow; Esc). */
+    fun cancelArrow() {
+        if (pendingAnchor == null) return
+        pendingAnchor = null
+        listener?.onStatus(null)
+        invalidate()
+    }
 
     private var selPage = -1
     private var selXref = 0
@@ -1545,8 +1593,10 @@ class PdfView(context: Context) : View(context) {
         // and it may land a little off a small glyph: 8 dp of tolerance, then snap onto it
         val text = if (click) d.pageText(c.page) else null
         val hit = text != null && text.onText(c.x0.toFloat(), c.y0.toFloat(), max(2f, 8 * dens / scale))
+        // Between the lines (zoomed in) a rectangle may be as low as one small line of text.
+        val minH = if (tightMinFs() <= TIGHT_MAX_FS) min(6.0, tightMinFs() * LINE_SPACING + 2 * TIGHT_PAD) else 6.0
         when {
-            !click && r0.width >= 15 && r0.height >= 6 -> {
+            !click && r0.width >= 15 && r0.height >= minH -> {
                 pendingAnchor = null
                 if (anchor != null && r0.contains(anchor.first, anchor.second)) anchor = null
                 startSession(c.page, r0, "", false, anchor, commentColor)
@@ -1555,33 +1605,76 @@ class PdfView(context: Context) : View(context) {
                 val (ax, ay) = text!!.clampToChar(text.nearest(c.x0.toFloat(), c.y0.toFloat()), c.x0.toFloat(), c.y0.toFloat())
                 pendingAnchor = Triple(c.page, ax.toDouble(), ay.toDouble()) // (new) point for an arrow
                 invalidate()
-                listener?.onStatus("Now drag the rectangle for the comment (Esc cancels the arrow).")
+                listener?.onStatus("Now drag the rectangle for the comment (Cancel arrow or Esc removes the arrow).")
             }
-            anchor != null -> listener?.onStatus("Drag a rectangle (a bit larger) for the comment; Esc cancels the arrow.")
+            anchor != null -> listener?.onStatus("Drag a rectangle (a bit larger) for the comment, or Cancel arrow.")
             click -> listener?.onStatus("Tap on the text to point an arrow at it, or drag a rectangle for a simple comment.")
-            else -> listener?.onStatus("The rectangle is too small for a comment.")
+            else -> listener?.onStatus("The rectangle is too small for a comment." + ENLARGE_HINT)
         }
     }
 
-    private fun startSession(page: Int, rect: Box, text: String, editing: Boolean, anchor: Pair<Double, Double>?, color: DoubleArray) {
+    /**
+     * Smallest font for writing between the lines at the present zoom: text must stay
+     * readable on screen ([TIGHT_READABLE_DP]), so the more the page is enlarged, the smaller.
+     */
+    private val ENLARGE_HINT = " To write between the lines, enlarge the text (pinch) and try again."
+
+    private fun tightMinFs(): Double =
+        max(TIGHT_MIN_FS, TIGHT_READABLE_DP * resources.displayMetrics.density / scale)
+
+    private fun startSession(
+        page: Int, rect: Box, text: String, editing: Boolean, anchor: Pair<Double, Double>?, color: DoubleArray,
+        oldFs: Double = COMMENT_MAX_FS,
+    ) {
         val d = doc ?: return
-        val space = d.freeSpace(page, rect) ?: return
+        val normal = d.freeSpace(page, rect) ?: return
+        // No room by the usual rules: try between the lines (font below 4 pt, thin clearance).
+        // An edited tight comment may keep its size even at a lower zoom.
+        var space = normal
+        var hint: String? = null
+        val fits = if (text.isEmpty()) normal.hasRoom() else normal.fit(text) != null
+        if (!fits) {
+            val tMin = min(tightMinFs(), oldFs)
+            val tight = if (tMin <= TIGHT_MAX_FS) d.freeSpace(page, rect, tMin) else null
+            if (tight != null && (if (text.isEmpty()) tight.hasRoom() else tight.fit(text) != null)) {
+                space = tight
+            } else if (text.isEmpty() && tMin > TIGHT_MIN_FS && d.freeSpace(page, rect, TIGHT_MIN_FS)?.hasRoom() == true) {
+                hint = "No white space found in that rectangle." + ENLARGE_HINT
+            }
+        }
         val s = Session(page, rect, space, editing, anchor, color)
         session = s
         if (!setText(text, text.length, quiet = true)) { // should not happen; keep what fits
             setText("", 0, quiet = true)
         }
-        val lay = s.layout
         listener?.onStatus(
-            if (lay == null || lay.slots.isEmpty()) "No white space found in that rectangle."
-            else "Type the comment. Enter = new paragraph, Ctrl+Enter or Done = finish.",
+            when {
+                hint != null -> hint
+                !space.hasRoom() -> "No white space found in that rectangle."
+                space !== normal -> "Between the lines (small text). Type the comment; Done = finish."
+                else -> "Type the comment. Enter = new paragraph, Ctrl+Enter or Done = finish."
+            },
         )
         listener?.onSessionChanged(true)
         requestFocus()
-        val imm = context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-        imm.restartInput(this)
-        imm.showSoftInput(this, 0)
+        imm().restartInput(this)
+        // Ask once the input connection is up (see onCreateInputConnection): asked at
+        // once, before the keyboard is bound to this view, the request is dropped.
+        wantKeyboard = true
+        postDelayed({ if (wantKeyboard) showKeyboard() }, 300)
         invalidate()
+    }
+
+    /** Bring up the on-screen keyboard for the comment being typed (also the toolbar's Keyboard). */
+    private var wantKeyboard = false
+
+    fun showKeyboard() {
+        wantKeyboard = false
+        if (session == null) return
+        if (!hasFocus()) requestFocus()
+        // With MagicOS's pen writing on, an input started by the pen goes to its pen panel
+        // (com.hihonor.globalwrite) instead: a finger tap on Keyboard brings Gboard back.
+        imm().showSoftInput(this, 0)
     }
 
     /** Lay out [new] text; false (and nothing changes) if it does not fit. */
@@ -1601,6 +1694,7 @@ class PdfView(context: Context) : View(context) {
         s.selAnchor = null
         s.carets = lay.carets(new)
         if (imeText.toString() != new) pushToIme(false)
+        if (!quiet) keepSessionVisible()
         if (!quiet) listener?.onStatus(String.format(java.util.Locale.US, "Font size %.2f pt.  Enter = new paragraph, Ctrl+Enter or Done = finish.", lay.fs))
         invalidate()
         return true
@@ -1687,7 +1781,7 @@ class PdfView(context: Context) : View(context) {
             return
         }
         renderer?.pageChanged(page)
-        startSession(page, data.rect, data.text, true, data.anchor, data.color)
+        startSession(page, data.rect, data.text, true, data.anchor, data.color, data.fs)
     }
 
     fun editSelected() {
@@ -1783,7 +1877,7 @@ class PdfView(context: Context) : View(context) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (selComment && selPage >= 0) { editSelected(); return true }
             KeyEvent.KEYCODE_ESCAPE -> {
                 if (selPage >= 0) { clearSelection(); return true }
-                if (pendingAnchor != null) { pendingAnchor = null; listener?.onStatus(null); invalidate(); return true }
+                if (pendingAnchor != null) { cancelArrow(); return true }
             }
         }
         return false
@@ -1979,6 +2073,7 @@ class PdfView(context: Context) : View(context) {
         outAttrs.initialSelStart = selA
         outAttrs.initialSelEnd = selB
         outAttrs.setInitialSurroundingText(imeText)
+        if (wantKeyboard) post { if (wantKeyboard) showKeyboard() }
         return object : android.view.inputmethod.BaseInputConnection(this, true) {
             private var batch = 0
             override fun getEditable(): android.text.Editable = imeText

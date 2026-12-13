@@ -26,6 +26,9 @@ import io.github.robertozamparelli.margo.comment.LEADER_LIGHTEN
 import io.github.robertozamparelli.margo.comment.LEADER_WIDTH
 import io.github.robertozamparelli.margo.comment.Layout
 import io.github.robertozamparelli.margo.comment.MASK_SCALE
+import io.github.robertozamparelli.margo.comment.COMMENT_MIN_FS
+import io.github.robertozamparelli.margo.comment.TIGHT_MAX_FS
+import io.github.robertozamparelli.margo.comment.TIGHT_PAD
 import io.github.robertozamparelli.margo.comment.lighter
 import io.github.robertozamparelli.margo.comment.routeLeader
 import io.github.robertozamparelli.margo.comment.textBox
@@ -136,7 +139,7 @@ class PdfDocument private constructor(
         is CommentSnap -> {
             val c = sn.data
             val lay = c.lines?.let { Layout(c.fs, it, c.marks, emptyList(), emptyList(), emptyMap()) }
-                ?: freeSpaceOf(p, c.rect).fit(c.text)
+                ?: layoutFor(p, c.rect, c.text, c.fs)
                 ?: Layout(c.fs, emptyList(), emptyList(), emptyList(), emptyList(), emptyMap())
             writeComment(p, page, c.rect, c.text, lay, c.color, c.anchor, c.leader)
         }
@@ -403,17 +406,26 @@ class PdfDocument private constructor(
         return Mask(FreeSpace.occupied(argb), w, h, px, py)
     }
 
-    private fun freeSpaceOf(p: PDFPage, rect: Box): FreeSpace {
+    /** White space in [rect]; with [tightMin], the between-the-lines rules from that font size. */
+    private fun freeSpaceOf(p: PDFPage, rect: Box, tightMin: Double? = null): FreeSpace {
         val m = mask(p, rect, MASK_SCALE)
-        return FreeSpace(rect, m.occ, m.w, m.h, m.px.toDouble() / MASK_SCALE, m.py.toDouble() / MASK_SCALE)
+        val ox = m.px.toDouble() / MASK_SCALE
+        val oy = m.py.toDouble() / MASK_SCALE
+        return if (tightMin == null) FreeSpace(rect, m.occ, m.w, m.h, ox, oy)
+        else FreeSpace(rect, m.occ, m.w, m.h, ox, oy, TIGHT_PAD, tightMin, TIGHT_MAX_FS)
     }
 
+    /** Lay out a comment that had font size [oldFs]: a tight one may stay tight (as small as it was). */
+    private fun layoutFor(p: PDFPage, rect: Box, text: String, oldFs: Double): Layout? =
+        freeSpaceOf(p, rect).fit(text)
+            ?: if (oldFs < COMMENT_MIN_FS) freeSpaceOf(p, rect, oldFs).fit(text) else null
+
     /** The white space in [rect] of [page], as the page is now (for typing a comment). */
-    fun freeSpace(page: Int, rect: Box): FreeSpace? = synchronized(lock) {
+    fun freeSpace(page: Int, rect: Box, tightMin: Double? = null): FreeSpace? = synchronized(lock) {
         if (closed) return null
         val p = doc.loadPage(page) as PDFPage
         try {
-            freeSpaceOf(p, rect)
+            freeSpaceOf(p, rect, tightMin)
         } finally {
             p.destroy()
         }
@@ -649,7 +661,7 @@ class PdfDocument private constructor(
             val text = newText ?: data.text
             val sn = CommentSnap(data, xref)
             removeAnnot(p, xref)
-            val lay = if (text.isNotBlank()) freeSpaceOf(p, r).fit(text) else null
+            val lay = if (text.isNotBlank()) layoutFor(p, r, text, data.fs) else null
             if (lay == null) {
                 restoreAll(p, page, listOf(sn)) // put it back as it was
                 changed(page)

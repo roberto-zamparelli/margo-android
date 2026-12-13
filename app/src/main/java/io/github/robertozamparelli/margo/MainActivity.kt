@@ -139,6 +139,7 @@ class MainActivity : ComponentActivity() {
     private val findFocus = androidx.compose.ui.focus.FocusRequester()
     private var selection by mutableStateOf<String?>(null) // "comment", "annotation" or null
     private var typing by mutableStateOf(false)
+    private var arrowPending by mutableStateOf(false) // an arrow point waits for its rectangle
     private var commentColor by mutableIntStateOf(0)
 
     /** Colour index per mark style and for drawing (as on the desktop). */
@@ -288,6 +289,10 @@ class MainActivity : ComponentActivity() {
                         }
                         else -> {}
                     }
+                }
+
+                override fun onArrowPending(pending: Boolean) {
+                    arrowPending = pending
                 }
 
                 override fun onSessionChanged(active: Boolean) {
@@ -1253,6 +1258,9 @@ class MainActivity : ComponentActivity() {
                 Spacer(Modifier.width(12.dp))
             }
             if (typing) TextButton(onClick = { pdfView.commitSession() }, contentPadding = small) { Text("Done") }
+            // no Esc on the tablet: the on-screen keyboard on demand, and a way to drop the arrow
+            if (typing) TextButton(onClick = { pdfView.showKeyboard() }, contentPadding = small) { Text("Keyboard") }
+            if (arrowPending && !typing) TextButton(onClick = { pdfView.cancelArrow() }, contentPadding = small) { Text("Cancel arrow") }
             if (selection == "comment" && !typing) TextButton(onClick = { pdfView.editSelected() }, contentPadding = small) { Text("Edit") }
             if (selection != null && !typing) TextButton(onClick = { pdfView.deleteSelected() }, contentPadding = small) { Text("Delete") }
             val pending = ""
