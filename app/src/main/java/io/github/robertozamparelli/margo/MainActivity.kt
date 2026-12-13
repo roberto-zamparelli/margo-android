@@ -56,7 +56,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -1038,21 +1037,22 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun Toolbar() {
+    private fun Toolbar() = androidx.compose.foundation.layout.BoxWithConstraints {
         val d = pdf
+        // Portrait (about 850-960 dp wide on the MagicPad) does not fit the full-size
+        // buttons: tighten them and shorten "Fit width".
+        val compact = maxWidth < 1100.dp
+        val pad = if (compact) 7.dp else 12.dp
+        val iconWidth = if (compact) 34.dp else 48.dp
         Row(
             Modifier.fillMaxWidth().height(48.dp).background(MaterialTheme.colorScheme.surfaceVariant)
                 .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = { openDocument.launch(arrayOf("application/pdf")) }) { Text("Open") }
-            IconButton(onClick = { pdfView.back() }, enabled = canBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-            }
-            IconButton(onClick = { pdfView.forward() }, enabled = canForward) {
-                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Forward")
-            }
-            Spacer(Modifier.width(8.dp))
+            ToolButton("Open", pad) { openDocument.launch(arrayOf("application/pdf")) }
+            ToolIcon(Icons.AutoMirrored.Filled.ArrowBack, "Back", iconWidth, canBack) { pdfView.back() }
+            ToolIcon(Icons.AutoMirrored.Filled.ArrowForward, "Forward", iconWidth, canForward) { pdfView.forward() }
+            Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
             // The title: tap for the open documents (the desktop's Window menu) and Close.
             Box(Modifier.weight(1f)) {
                 Text(
@@ -1092,33 +1092,77 @@ class MainActivity : ComponentActivity() {
             if (d != null) {
                 for (t in listOf(Tool.SELECT, Tool.COMMENT, Tool.MARK, Tool.DRAW)) {
                     val on = t == tool
-                    TextButton(
-                        onClick = { selectTool(t) },
-                        colors = if (on) ButtonDefaults.textButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                        ) else ButtonDefaults.textButtonColors(),
-                    ) { Text(t.label) }
+                    ToolButton(
+                        t.label, pad,
+                        container = if (on) MaterialTheme.colorScheme.primary else null,
+                        content = if (on) MaterialTheme.colorScheme.onPrimary else null,
+                    ) { selectTool(t) }
                 }
-                Spacer(Modifier.width(16.dp))
-                TextButton(
-                    onClick = { toggleComments() },
-                    colors = if (commentsOpen) ButtonDefaults.textButtonColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    ) else ButtonDefaults.textButtonColors(),
-                ) { Text("Notes") }
-                TextButton(onClick = { if (findOpen) closeFind() else openFind() }) { Text("Find") }
-                TextButton(onClick = { save() }, enabled = dirty || typing) { Text("Save") }
-                TextButton(onClick = { undo() }, enabled = canUndo) { Text("Undo") }
-                TextButton(onClick = { askPage = true }) { Text("${page + 1} / ${d.pageCount}") }
-                TextButton(onClick = { pdfView.fitWidth() }) { Text("Fit width") }
+                Spacer(Modifier.width(if (compact) 8.dp else 16.dp))
+                ToolButton(
+                    "Notes", pad,
+                    container = if (commentsOpen) MaterialTheme.colorScheme.secondaryContainer else null,
+                ) { toggleComments() }
+                ToolButton("Find", pad) { if (findOpen) closeFind() else openFind() }
+                ToolButton("Save", pad, enabled = dirty || typing) { save() }
+                ToolButton("Undo", pad, enabled = canUndo) { undo() }
+                ToolButton("${page + 1} / ${d.pageCount}", pad) { askPage = true }
+                ToolButton(if (compact) "Fit" else "Fit width", pad) { pdfView.fitWidth() }
             }
             Box {
-                IconButton(onClick = { menuOpen = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "More")
-                }
+                ToolIcon(Icons.Filled.MoreVert, "More", iconWidth) { menuOpen = true }
                 MainMenu()
             }
+        }
+    }
+
+    /** A toolbar icon button: like IconButton, but without its forced 48 dp touch area. */
+    @Composable
+    private fun ToolIcon(
+        icon: androidx.compose.ui.graphics.vector.ImageVector,
+        description: String,
+        width: androidx.compose.ui.unit.Dp,
+        enabled: Boolean = true,
+        onClick: () -> Unit,
+    ) {
+        Box(
+            Modifier.size(width, 40.dp)
+                .clip(CircleShape)
+                .clickable(enabled = enabled, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                icon, contentDescription = description,
+                tint = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
+                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+            )
+        }
+    }
+
+    /** A toolbar text button without the Material minimum width, so the row can be packed tighter. */
+    @Composable
+    private fun ToolButton(
+        label: String,
+        pad: androidx.compose.ui.unit.Dp,
+        enabled: Boolean = true,
+        container: Color? = null,
+        content: Color? = null,
+        onClick: () -> Unit,
+    ) {
+        val fg = when {
+            !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+            content != null -> content
+            else -> MaterialTheme.colorScheme.primary
+        }
+        Box(
+            Modifier.height(40.dp)
+                .clip(androidx.compose.foundation.shape.RoundedCornerShape(50))
+                .background(container ?: Color.Transparent)
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = pad),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1)
         }
     }
 
