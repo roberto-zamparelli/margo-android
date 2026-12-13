@@ -247,6 +247,13 @@ class PdfView(context: Context) : View(context) {
 
     private var fitMode: Fit? = null
     private var fitModeScale = 0f
+
+    /**
+     * In "fit text width" the text edges sit at the screen edges, and a slightly slanted
+     * drag would push them off: there finger and pen scroll only vertically. A pinch, or a
+     * double tap to another fit, unlocks it (arrow keys still pan sideways).
+     */
+    private val lockX get() = fitMode == Fit.TEXT && abs(scale - fitModeScale) < fitModeScale * 0.005f
     private val contentBoxes = HashMap<Int, RectF?>()
 
     private fun cycleFit(x: Float, y: Float) {
@@ -513,6 +520,11 @@ class PdfView(context: Context) : View(context) {
     // ---- touch ---------------------------------------------------------------------
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(det: ScaleGestureDetector): Boolean {
+            fitMode = null // a pinch leaves the fit (and its vertical-only scrolling)
+            return true
+        }
+
         override fun onScale(det: ScaleGestureDetector): Boolean {
             zoomAbout(scale * det.scaleFactor, det.focusX, det.focusY)
             invalidate()
@@ -526,7 +538,8 @@ class PdfView(context: Context) : View(context) {
         override fun onDown(e: MotionEvent) = true
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-            offX += dx; offY += dy
+            if (!lockX) offX += dx
+            offY += dy
             clamp()
             invalidate()
             return true
@@ -535,7 +548,7 @@ class PdfView(context: Context) : View(context) {
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
             if (scaleDetector.isInProgress) return false
             scroller.fling(
-                offX.toInt(), offY.toInt(), -vx.toInt(), -vy.toInt(),
+                offX.toInt(), offY.toInt(), if (lockX) 0 else -vx.toInt(), -vy.toInt(),
                 0, max(0f, maxW * scale - width).toInt(), 0, max(0f, totalH * scale - height).toInt(),
             )
             postInvalidateOnAnimation()
