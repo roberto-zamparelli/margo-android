@@ -80,6 +80,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
@@ -148,6 +155,7 @@ class MainActivity : ComponentActivity() {
         MarkStyle.UNDERLINE.name to Style.DEFAULT_LINE_MARK,
         MarkStyle.STRIKEOUT.name to Style.DEFAULT_LINE_MARK,
         MarkStyle.SQUIGGLY.name to Style.DEFAULT_LINE_MARK,
+        MarkStyle.CLEAR.name to Style.DEFAULT_HIGHLIGHT, // unused: Clear has no colour
         "DRAW" to Style.DEFAULT_DRAW,
     )
 
@@ -534,7 +542,7 @@ class MainActivity : ComponentActivity() {
                     if (commentContext) pickCommentColor(keyCode - KeyEvent.KEYCODE_1) else setColor(keyCode - KeyEvent.KEYCODE_1)
                 in KeyEvent.KEYCODE_4..KeyEvent.KEYCODE_6 -> if (!commentContext) setColor(keyCode - KeyEvent.KEYCODE_1)
                 else -> {
-                    val style = MarkStyle.entries.firstOrNull { KeyEvent.keyCodeFromString("KEYCODE_${it.key}") == keyCode }
+                    val style = MarkStyle.entries.firstOrNull { it.key != null && KeyEvent.keyCodeFromString("KEYCODE_${it.key}") == keyCode }
                         ?: return super.onKeyDown(keyCode, event)
                     chooseMarkStyle(style)
                 }
@@ -1110,7 +1118,7 @@ class MainActivity : ComponentActivity() {
                 ) { toggleComments() }
                 ToolButton("Find", pad) { if (findOpen) closeFind() else openFind() }
                 ToolButton("Save", pad, enabled = dirty || typing) { save() }
-                ToolButton("Undo", pad, enabled = canUndo) { undo() }
+                ToolButton("Undo", pad, enabled = canUndo, bold = true) { undo() }
                 ToolButton("${page + 1} / ${d.pageCount}", pad) { askPage = true }
                 ToolButton(if (compact) "Fit" else "Fit width", pad) { pdfView.fitWidth() }
             }
@@ -1152,6 +1160,7 @@ class MainActivity : ComponentActivity() {
         enabled: Boolean = true,
         container: Color? = null,
         content: Color? = null,
+        bold: Boolean = false,
         onClick: () -> Unit,
     ) {
         val fg = when {
@@ -1167,8 +1176,65 @@ class MainActivity : ComponentActivity() {
                 .padding(horizontal = pad),
             contentAlignment = Alignment.Center,
         ) {
-            Text(label, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            Text(
+                label, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1,
+                fontWeight = if (bold) FontWeight.ExtraBold else null,
+            )
         }
+    }
+
+    /**
+     * A mark style's name drawn with its own mark in [rgb] (the desktop shows "ab" so
+     * decorated): highlighted, underlined, struck out, wavy; Clear stays plain.
+     */
+    @Composable
+    private fun MarkLabel(st: MarkStyle, rgb: FloatArray) {
+        var lay by remember { mutableStateOf<TextLayoutResult?>(null) }
+        val c = if (st == MarkStyle.HIGHLIGHT) Style.lighter(rgb) else rgb
+        val col = Color(c[0], c[1], c[2])
+        Text(
+            st.label, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+            onTextLayout = { lay = it },
+            modifier = Modifier.drawWithContent {
+                val l = lay
+                if (l == null || st == MarkStyle.CLEAR) {
+                    drawContent(); return@drawWithContent
+                }
+                val base = l.firstBaseline
+                val em = l.layoutInput.style.fontSize.toPx()
+                val w = size.width
+                val stroke = 1.3.dp.toPx()
+                when (st) {
+                    MarkStyle.HIGHLIGHT -> {
+                        drawRect(col, Offset(-2.dp.toPx(), base - 0.8f * em), Size(w + 4.dp.toPx(), 1.05f * em))
+                        drawContent()
+                    }
+                    MarkStyle.UNDERLINE -> {
+                        drawContent()
+                        drawLine(col, Offset(0f, base + 0.15f * em), Offset(w, base + 0.15f * em), stroke)
+                    }
+                    MarkStyle.STRIKEOUT -> {
+                        drawContent()
+                        drawLine(col, Offset(0f, base - 0.3f * em), Offset(w, base - 0.3f * em), stroke)
+                    }
+                    else -> {
+                        drawContent()
+                        val y = base + 0.2f * em
+                        val amp = 1.3.dp.toPx()
+                        val step = 2.dp.toPx()
+                        val path = Path()
+                        var x = 0f
+                        var k = 0
+                        path.moveTo(x, y - amp)
+                        while (x < w) {
+                            x += step; k++
+                            path.lineTo(x, if (k % 2 == 0) y - amp else y + amp)
+                        }
+                        drawPath(path, col, style = Stroke(stroke))
+                    }
+                }
+            },
+        )
     }
 
     /** Second row, as on the desktop: the tool's options (styles, colours) and a hint. */
@@ -1202,7 +1268,8 @@ class MainActivity : ComponentActivity() {
                     for (st in MarkStyle.entries) {
                         val (name, rgb) = Style.HIGHLIGHT_COLORS[colors[st.name]!!]
                         TextButton(onClick = { pdfView.markSelection(st, rgb) }, contentPadding = small) {
-                            Text("${st.label} ($name)", style = MaterialTheme.typography.bodySmall)
+                            MarkLabel(st, rgb)
+                            if (st != MarkStyle.CLEAR) Text(" ($name)", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -1217,11 +1284,11 @@ class MainActivity : ComponentActivity() {
                         colors = if (on) ButtonDefaults.textButtonColors(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         ) else ButtonDefaults.textButtonColors(),
-                    ) { Text(st.label, style = MaterialTheme.typography.bodySmall) }
+                    ) { MarkLabel(st, Style.HIGHLIGHT_COLORS[colors[st.name]!!].second) }
                 }
                 Spacer(Modifier.width(12.dp))
             }
-            if (tool == Tool.MARK || tool == Tool.DRAW) {
+            if ((tool == Tool.MARK && markStyle != MarkStyle.CLEAR) || tool == Tool.DRAW) {
                 val current = colors[colorContext()]
                 Style.HIGHLIGHT_COLORS.forEachIndexed { i, (name, rgb) ->
                     val c = if (tool == Tool.MARK && markStyle == MarkStyle.HIGHLIGHT) Style.lighter(rgb) else rgb
@@ -1311,12 +1378,17 @@ Pen and finger
 
 Tools (keys with the keyboard attached)
   S Select   C Comment   D Draw   V / Esc View
-  H highlight  U underline  X strike out  W wavy underline
+  H highlight  U underline  X strike out  W wavy
   1-6 colour (comments: 1 red, 2 black, 3 blue)
 
 Select
   Text: drag the pen over the text.  Rectangle: only the text inside it
-  (rows; cells separated by tabs).  Then Copy (Ctrl+C), Find, or a mark.
+  (rows; cells separated by tabs).  Then Copy (Ctrl+C), Find, a mark,
+  or Clear (removes the marks from the selected text).
+
+Mark
+  Stroke over the text with the pen. Clear: the stroke removes the marks
+  from the letters it passes over.
 
 Comments
   Drag a rectangle with the pen and type. Tap a word first for an arrow.

@@ -234,14 +234,15 @@ class PdfDocument private constructor(
         }
 
     /** Text markup over [rects] (one per line). Highlights are made paler, as on the desktop. */
-    fun addMarkup(page: Int, style: MarkStyle, rects: List<RectF>, rgb: FloatArray) =
-        edit(page) { p ->
+    fun addMarkup(page: Int, style: MarkStyle, rects: List<RectF>, rgb: FloatArray): Boolean =
+        if (style == MarkStyle.CLEAR) clearMarkup(page, rects) else edit(page) { p ->
             val a = p.createAnnotation(
                 when (style) {
                     MarkStyle.HIGHLIGHT -> PDFAnnotation.TYPE_HIGHLIGHT
                     MarkStyle.UNDERLINE -> PDFAnnotation.TYPE_UNDERLINE
                     MarkStyle.STRIKEOUT -> PDFAnnotation.TYPE_STRIKE_OUT
                     MarkStyle.SQUIGGLY -> PDFAnnotation.TYPE_SQUIGGLY
+                    MarkStyle.CLEAR -> error("not a mark")
                 },
             )
             a.quadPoints = rects.map { Quad(it.left, it.top, it.right, it.top, it.left, it.bottom, it.right, it.bottom) }
@@ -249,12 +250,72 @@ class PdfDocument private constructor(
             finish(a, if (style == MarkStyle.HIGHLIGHT) Style.lighter(rgb) else rgb)
         }
 
+    /**
+     * Take the marks (highlight, underline, strike out, wavy) away from the text under
+     * [rects] (one per line): each mark loses the part of its lines that overlaps them,
+     * and is re-created with what is left. Returns false if no mark was touched.
+     */
+    fun clearMarkup(page: Int, rects: List<RectF>): Boolean = synchronized(lock) {
+        if (pdf == null || closed || rects.isEmpty()) return false
+        val p = doc.loadPage(page) as PDFPage
+        val made = ArrayList<Int>()
+        val snaps = ArrayList<Snap>()
+        try {
+            for (a in (p.annotations ?: emptyArray()).toList()) {
+                if (a.type != PDFAnnotation.TYPE_HIGHLIGHT && a.type != PDFAnnotation.TYPE_UNDERLINE &&
+                    a.type != PDFAnnotation.TYPE_STRIKE_OUT && a.type != PDFAnnotation.TYPE_SQUIGGLY
+                ) continue
+                val quads = a.quadPoints ?: continue
+                var touched = false
+                val left = ArrayList<RectF>()
+                for (q in quads) {
+                    var parts = listOf(RectF(
+                        minOf(q.ul_x, q.ll_x, q.ur_x, q.lr_x), minOf(q.ul_y, q.ll_y, q.ur_y, q.lr_y),
+                        maxOf(q.ul_x, q.ll_x, q.ur_x, q.lr_x), maxOf(q.ul_y, q.ll_y, q.ur_y, q.lr_y),
+                    ))
+                    for (c in rects) {
+                        parts = parts.flatMap { b ->
+                            val ov = minOf(b.bottom, c.bottom) - maxOf(b.top, c.top)
+                            if (ov < 0.5f * minOf(b.height(), c.height()) || c.right <= b.left || c.left >= b.right) {
+                                listOf(b)
+                            } else {
+                                touched = true
+                                listOfNotNull(
+                                    RectF(b.left, b.top, c.left, b.bottom).takeIf { it.width() > 1f },
+                                    RectF(c.right, b.top, b.right, b.bottom).takeIf { it.width() > 1f },
+                                )
+                            }
+                        }
+                    }
+                    left.addAll(parts)
+                }
+                if (!touched) continue
+                val sn = snapshot(a) ?: continue
+                val type = a.type
+                val color = a.color ?: FloatArray(3)
+                p.deleteAnnotation(a)
+                snaps.add(sn)
+                if (left.isNotEmpty()) {
+                    val n = p.createAnnotation(type)
+                    n.quadPoints = left.map { Quad(it.left, it.top, it.right, it.top, it.left, it.bottom, it.right, it.bottom) }
+                        .toTypedArray()
+                    made.addAll(finish(n, color))
+                }
+            }
+            if (snaps.isNotEmpty()) push(page, remove = made, restore = snaps)
+        } finally {
+            changed(page)
+            p.destroy()
+        }
+        snaps.isNotEmpty()
+    }
+
     /** The same mark on several pages ([parts]: page and line rectangles), undone as one step. */
     fun addMarkups(parts: List<Pair<Int, List<RectF>>>, style: MarkStyle, rgb: FloatArray): Boolean = synchronized(lock) {
         var any = false
         for ((page, rects) in parts) {
             if (rects.isEmpty()) continue
-            if (!addMarkup(page, style, rects, rgb)) return any
+            if (!addMarkup(page, style, rects, rgb)) continue
             if (any) undoSteps.last().withPrev = true
             any = true
         }

@@ -1158,7 +1158,12 @@ class PdfView(context: Context) : View(context) {
                 val m = mark ?: return
                 mark = null
                 if (m.rects.isNotEmpty() && d.addMarkup(m.page, markStyle, m.rects, markRgb)) {
-                    committed(Ghost(m.page, null, m, markStyle, markRgb))
+                    if (markStyle == MarkStyle.CLEAR) {
+                        renderer?.pageChanged(m.page)
+                        listener?.onEdited()
+                    } else {
+                        committed(Ghost(m.page, null, m, markStyle, markRgb))
+                    }
                 }
             }
             MotionEvent.ACTION_CANCEL -> mark = null
@@ -1216,8 +1221,9 @@ class PdfView(context: Context) : View(context) {
         pageRect(m.page, r)
         val b = doc!!.pageBounds[m.page]
         val z = scale
-        if (style == MarkStyle.HIGHLIGHT) {
-            markFillPaint.color = Style.argb(Style.lighter(rgb), 160)
+        if (style == MarkStyle.HIGHLIGHT || style == MarkStyle.CLEAR) {
+            markFillPaint.color = if (style == MarkStyle.CLEAR) android.graphics.Color.argb(70, 120, 120, 120)
+            else Style.argb(Style.lighter(rgb), 160)
             for (q in m.rects) {
                 canvas.drawRect(r.left + (q.left - b.left) * z, r.top + (q.top - b.top) * z,
                     r.left + (q.right - b.left) * z, r.top + (q.bottom - b.top) * z, markFillPaint)

@@ -17,9 +17,11 @@ enum class Tool(val label: String, val hint: String) {
     DRAW("Draw", "Draw with the pen; hold it still for half a second to make the line straight · long press: next colour"),
 }
 
-enum class MarkStyle(val label: String, val key: Char) {
+/** CLEAR is not a mark: it takes the marks away from the letters stroked over. */
+enum class MarkStyle(val label: String, val key: Char?) {
     HIGHLIGHT("Highlight", 'H'),
     UNDERLINE("Underline", 'U'),
     STRIKEOUT("Strike out", 'X'),
-    SQUIGGLY("Wavy underline", 'W'),
+    SQUIGGLY("Wavy", 'W'),
+    CLEAR("Clear", null),
 }
