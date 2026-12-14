@@ -818,7 +818,9 @@ class PdfView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 if (pressFired) return true
-                if (abs(e.x - pressX) + abs(e.y - pressY) > LONG_PRESS_SLOP) removeCallbacks(longPress)
+                if (kotlin.math.hypot(e.x - pressX, e.y - pressY) > LONG_PRESS_SLOP_DP * resources.displayMetrics.density) {
+                    removeCallbacks(longPress)
+                }
                 return false
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -2428,7 +2430,9 @@ class PdfView(context: Context) : View(context) {
 
     companion object {
         private const val LONG_PRESS_MS = 600L
-        private const val LONG_PRESS_SLOP = 12f // screen pixels
+        // How far the pen may wander during a long press. A held pen trembles by a millimetre
+        // or so, more as it lands; 12 pixels (~1 mm on the MagicPad) was too strict.
+        private const val LONG_PRESS_SLOP_DP = 10f
         private const val GAP = 8f     // points between pages
         private const val MARGIN = 6f  // pixels left and right at fit width
         private const val PALM_MS = 250L // finger ignored this long after the pen was near
