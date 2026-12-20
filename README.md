@@ -16,7 +16,7 @@ standard PDF annotations in the same format as the desktop app.
   if needed; **anchored comments** with an arrow to a word; select, move, edit, recolour
   (red, black, blue), delete.
 - **Marks** (highlight, underline, strike out, wavy underline) letter by letter, and **drawing**
-  (hold the pen still to make a straight line).
+  (hold the pen still to make a straight line), with an eraser for each.
 - **Select** text with the pen, in reading order (also across pages: the document scrolls
   when the pen nears the edge of the screen) or by **rectangle** (table columns, copied with
   tabs between cells); copy it, search for it or mark it.

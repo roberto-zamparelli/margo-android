@@ -310,6 +310,31 @@ class PdfDocument private constructor(
         snaps.isNotEmpty()
     }
 
+    /** Drawings on [page] (ink and straight lines; not the arrows of comments). */
+    fun drawings(page: Int): List<AnnotInfo> = annots(page).filter {
+        (it.type == PDFAnnotation.TYPE_INK || it.type == PDFAnnotation.TYPE_LINE) && it.strokes.isNotEmpty()
+    }
+
+    /** Remove the drawings [xrefs] from [page] as one undoable step; returns how many went. */
+    fun eraseDrawings(page: Int, xrefs: Set<Int>): Int = synchronized(lock) {
+        if (pdf == null || closed || xrefs.isEmpty()) return 0
+        val p = doc.loadPage(page) as PDFPage
+        val snaps = ArrayList<Snap>()
+        try {
+            for (a in (p.annotations ?: emptyArray()).toList()) {
+                if (a.getObject().asIndirect() !in xrefs) continue
+                val sn = snapshot(a) ?: continue
+                p.deleteAnnotation(a)
+                snaps.add(sn)
+            }
+            if (snaps.isNotEmpty()) push(page, restore = snaps)
+        } finally {
+            changed(page)
+            p.destroy()
+        }
+        snaps.size
+    }
+
     /** The same mark on several pages ([parts]: page and line rectangles), undone as one step. */
     fun addMarkups(parts: List<Pair<Int, List<RectF>>>, style: MarkStyle, rgb: FloatArray): Boolean = synchronized(lock) {
         var any = false

@@ -18,10 +18,12 @@ enum class Tool(val label: String, val hint: String) {
 }
 
 /** CLEAR is not a mark: it takes the marks away from the letters stroked over. */
-enum class MarkStyle(val label: String, val key: Char?) {
+enum class MarkStyle(val label: String, val key: Char) {
     HIGHLIGHT("Highlight", 'H'),
     UNDERLINE("Underline", 'U'),
     STRIKEOUT("Strike out", 'X'),
     SQUIGGLY("Wavy", 'W'),
-    CLEAR("Clear", null),
+    CLEAR("Clear", 'E'), // E in the Draw tool is the eraser
 }
+
+const val ERASE_HINT = "Stroke across drawings with the pen, or tap one, to remove them · long press: back to Pen"

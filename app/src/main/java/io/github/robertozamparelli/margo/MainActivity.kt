@@ -93,6 +93,7 @@ import androidx.lifecycle.lifecycleScope
 import io.github.robertozamparelli.margo.comment.COMMENT_COLORS
 import io.github.robertozamparelli.margo.debug.InputLog
 import io.github.robertozamparelli.margo.pdf.PdfDocument
+import io.github.robertozamparelli.margo.ui.ERASE_HINT
 import io.github.robertozamparelli.margo.ui.MarkStyle
 import io.github.robertozamparelli.margo.ui.PdfView
 import io.github.robertozamparelli.margo.ui.Tool
@@ -110,6 +111,7 @@ class MainActivity : ComponentActivity() {
     private var askPage by mutableStateOf(false)
     private var tool by mutableStateOf(Tool.VIEW)
     private var markStyle by mutableStateOf(MarkStyle.HIGHLIGHT)
+    private var erasing by mutableStateOf(false) // Draw tool: the eraser instead of the pen
     private var status by mutableStateOf<String?>(null)
     private var canUndo by mutableStateOf(false)
     private var dirty by mutableStateOf(false)
@@ -290,7 +292,7 @@ class MainActivity : ComponentActivity() {
                     when (tool) { // as the desktop's right-click
                         Tool.COMMENT -> selectTool(Tool.MARK, toggle = false)
                         Tool.MARK -> selectTool(Tool.COMMENT, toggle = false)
-                        Tool.DRAW -> {
+                        Tool.DRAW -> if (erasing) eraseMode(false) else {
                             val i = (colors["DRAW"]!! + 1) % Style.HIGHLIGHT_COLORS.size
                             setColor(i)
                             status = "Colour: ${Style.HIGHLIGHT_COLORS[i].first}"
@@ -463,6 +465,13 @@ class MainActivity : ComponentActivity() {
     private fun selectTool(t: Tool, toggle: Boolean = true) {
         tool = if (toggle && t == tool) Tool.VIEW else t
         pdfView.tool = tool
+        eraseMode(false)
+    }
+
+    /** Draw tool: the pen draws, or ([on]) removes the drawings it crosses. */
+    private fun eraseMode(on: Boolean) {
+        erasing = on
+        pdfView.erasing = on
         status = null
     }
 
@@ -484,6 +493,7 @@ class MainActivity : ComponentActivity() {
     /** Keys 1–6 / swatches: colour of the current mark style or of drawing. */
     private fun setColor(i: Int) {
         if (tool != Tool.MARK && tool != Tool.DRAW) selectTool(Tool.MARK, toggle = false)
+        if (erasing) eraseMode(false) // a colour: back to drawing
         colors[colorContext()] = i
         syncPen()
     }
@@ -542,9 +552,9 @@ class MainActivity : ComponentActivity() {
                     if (commentContext) pickCommentColor(keyCode - KeyEvent.KEYCODE_1) else setColor(keyCode - KeyEvent.KEYCODE_1)
                 in KeyEvent.KEYCODE_4..KeyEvent.KEYCODE_6 -> if (!commentContext) setColor(keyCode - KeyEvent.KEYCODE_1)
                 else -> {
-                    val style = MarkStyle.entries.firstOrNull { it.key != null && KeyEvent.keyCodeFromString("KEYCODE_${it.key}") == keyCode }
+                    val style = MarkStyle.entries.firstOrNull { KeyEvent.keyCodeFromString("KEYCODE_${it.key}") == keyCode }
                         ?: return super.onKeyDown(keyCode, event)
-                    chooseMarkStyle(style)
+                    if (style == MarkStyle.CLEAR && tool == Tool.DRAW) eraseMode(true) else chooseMarkStyle(style)
                 }
             }
             return true
@@ -1237,6 +1247,20 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    /** A choice in the options row; the active one has a background and an outline. */
+    @Composable
+    private fun OptionButton(on: Boolean, onClick: () -> Unit, label: @Composable () -> Unit) {
+        val cs = MaterialTheme.colorScheme
+        TextButton(
+            onClick = onClick,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            border = if (on) androidx.compose.foundation.BorderStroke(2.dp, cs.primary) else null,
+            colors = if (on) ButtonDefaults.textButtonColors(containerColor = cs.surface, contentColor = cs.onSurface)
+            else ButtonDefaults.textButtonColors(),
+            modifier = Modifier.padding(horizontal = 2.dp),
+        ) { label() }
+    }
+
     /** Second row, as on the desktop: the tool's options (styles, colours) and a hint. */
     @Composable
     private fun OptionsRow() {
@@ -1249,13 +1273,9 @@ class MainActivity : ComponentActivity() {
             if (tool == Tool.SELECT) {
                 // the desktop's selection modes, then (with a selection) its right-click menu
                 for ((label, rect) in listOf("Text" to false, "Rectangle" to true)) {
-                    TextButton(
-                        onClick = { selectRect = rect; pdfView.selectRect = rect },
-                        contentPadding = small,
-                        colors = if (selectRect == rect) ButtonDefaults.textButtonColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        ) else ButtonDefaults.textButtonColors(),
-                    ) { Text(label, style = MaterialTheme.typography.bodySmall) }
+                    OptionButton(selectRect == rect, { selectRect = rect; pdfView.selectRect = rect }) {
+                        Text(label, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 if (textSelected) {
                     Spacer(Modifier.width(12.dp))
@@ -1277,14 +1297,17 @@ class MainActivity : ComponentActivity() {
             }
             if (tool == Tool.MARK) {
                 for (st in MarkStyle.entries) {
-                    val on = st == markStyle
-                    TextButton(
-                        onClick = { chooseMarkStyle(st) },
-                        contentPadding = small,
-                        colors = if (on) ButtonDefaults.textButtonColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        ) else ButtonDefaults.textButtonColors(),
-                    ) { MarkLabel(st, Style.HIGHLIGHT_COLORS[colors[st.name]!!].second) }
+                    OptionButton(st == markStyle, { chooseMarkStyle(st) }) {
+                        MarkLabel(st, Style.HIGHLIGHT_COLORS[colors[st.name]!!].second)
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            if (tool == Tool.DRAW) {
+                for ((label, on) in listOf("Pen" to false, "Erase" to true)) {
+                    OptionButton(erasing == on, { eraseMode(on) }) {
+                        Text(label, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 Spacer(Modifier.width(12.dp))
             }
@@ -1331,7 +1354,7 @@ class MainActivity : ComponentActivity() {
             if (selection == "comment" && !typing) TextButton(onClick = { pdfView.editSelected() }, contentPadding = small) { Text("Edit") }
             if (selection != null && !typing) TextButton(onClick = { pdfView.deleteSelected() }, contentPadding = small) { Text("Delete") }
             val pending = ""
-            val hint = status ?: (tool.hint + pending)
+            val hint = status ?: ((if (erasing) ERASE_HINT else tool.hint) + pending)
             Text(
                 hint,
                 Modifier.weight(1f),
@@ -1374,11 +1397,12 @@ Pen and finger
   Finger: scroll, pinch to zoom, double-tap to zoom, follow links.
   Pen: uses the active tool (tap the tool again to go back to View).
   Long press of the pen on empty space: Comment <-> Mark;
-  in Draw, the next colour.
+  in Draw, the next colour (from the eraser: back to the pen).
 
 Tools (keys with the keyboard attached)
   S Select   C Comment   D Draw   V / Esc View
   H highlight  U underline  X strike out  W wavy
+  E clear marks; in Draw, the eraser
   1-6 colour (comments: 1 red, 2 black, 3 blue)
 
 Select
@@ -1389,6 +1413,10 @@ Select
 Mark
   Stroke over the text with the pen. Clear: the stroke removes the marks
   from the letters it passes over.
+
+Draw
+  Pen: draw; hold it still for half a second for a straight line.
+  Erase: stroke across drawings, or tap one, to remove them.
 
 Comments
   Drag a rectangle with the pen and type. Tap a word first for an arrow.

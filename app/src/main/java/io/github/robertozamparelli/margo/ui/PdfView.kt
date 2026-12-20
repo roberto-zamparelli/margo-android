@@ -164,6 +164,7 @@ class PdfView(context: Context) : View(context) {
         contentBoxes.clear()
         ghosts.clear()
         stroke = null
+        erase = null
         mark = null
         session = null
         cdrag = null
@@ -737,13 +738,29 @@ class PdfView(context: Context) : View(context) {
      */
     private class Ghost(
         val page: Int, val stroke: Stroke?, val mark: MarkDrag?, val style: MarkStyle, val rgb: FloatArray,
-        val comment: GhostComment? = null,
+        val comment: GhostComment? = null, val erase: Erase? = null,
     ) {
         var ver = 0
     }
 
     private class GhostComment(val lines: List<TextLine>, val marks: List<TextLine>, val fs: Double, val color: DoubleArray, val box: Box?)
 
+    /** Draw tool: the pen removes the drawings it crosses instead of drawing (desktop: draw_mode). */
+    var erasing = false
+        set(value) {
+            field = value
+            removeCallbacks(hold)
+            stroke = null
+            erase = null
+            invalidate()
+        }
+
+    /** An eraser stroke: its path, the page's drawings and those touched so far. */
+    private class Erase(val page: Int, val cands: List<PdfDocument.AnnotInfo>, var x: Float, var y: Float) {
+        val hit = LinkedHashSet<Int>()
+    }
+
+    private var erase: Erase? = null
     private var stroke: Stroke? = null
     private var mark: MarkDrag? = null
     private val ghosts = ArrayList<Ghost>()
@@ -756,6 +773,7 @@ class PdfView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
+    private val erasePaint = Paint(inkPaint)
     private val markLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val markFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val inkPath = android.graphics.Path()
@@ -795,6 +813,7 @@ class PdfView(context: Context) : View(context) {
     private val longPress = Runnable {
         pressFired = true
         stroke = null
+        erase = null
         mark = null
         cdrag = null
         performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
@@ -845,7 +864,7 @@ class PdfView(context: Context) : View(context) {
         if (longPressEvent(e)) return
         when {
             session != null || cdrag != null || tool == Tool.COMMENT || tool == Tool.VIEW -> commentEvent(e)
-            tool == Tool.DRAW -> drawEvent(e)
+            tool == Tool.DRAW -> if (erasing) eraseEvent(e) else drawEvent(e)
             tool == Tool.MARK -> markEvent(e)
         }
         invalidate()
@@ -903,6 +922,100 @@ class PdfView(context: Context) : View(context) {
             MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(hold)
                 stroke = null
+            }
+        }
+    }
+
+    private fun eraseEvent(e: MotionEvent) {
+        val d = doc!!
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val i = pageAt((e.y + offY) / scale)
+                if (i >= d.pageCount) return
+                listener?.onStatus(null)
+                toPage(i, e.x, e.y, pt)
+                erase = Erase(i, d.drawings(i), pt[0], pt[1]).also { eraseTo(it, pt[0], pt[1]) }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val s = erase ?: return
+                for (h in 0..e.historySize) {
+                    val x = if (h < e.historySize) e.getHistoricalX(0, h) else e.x
+                    val y = if (h < e.historySize) e.getHistoricalY(0, h) else e.y
+                    toPage(s.page, x, y, pt)
+                    eraseTo(s, pt[0], pt[1])
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val s = erase ?: return
+                erase = null
+                val n = d.eraseDrawings(s.page, s.hit)
+                if (n > 0) {
+                    committed(Ghost(s.page, null, null, markStyle, inkRgb, erase = s))
+                    listener?.onStatus("$n drawing${if (n == 1) "" else "s"} erased (Undo brings ${if (n == 1) "it" else "them"} back).")
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> erase = null
+        }
+    }
+
+    /** Move the eraser to (x, y): the drawings it touches on the way will go (desktop: erase_hits). */
+    private fun eraseTo(s: Erase, x: Float, y: Float) {
+        val tol = max(3f, 6f * resources.displayMetrics.density / scale)
+        for (a in s.cands) {
+            if (a.xref !in s.hit && a.strokes.any { touches(s.x, s.y, x, y, it, tol) }) s.hit.add(a.xref)
+        }
+        s.x = x; s.y = y
+    }
+
+    private fun touches(ax: Float, ay: Float, bx: Float, by: Float, st: FloatArray, tol: Float): Boolean {
+        if (st.size == 2) return pointSeg(st[0], st[1], ax, ay, bx, by) < tol
+        var k = 0
+        while (k + 3 < st.size) {
+            if (segSeg(ax, ay, bx, by, st[k], st[k + 1], st[k + 2], st[k + 3]) < tol) return true
+            k += 2
+        }
+        return false
+    }
+
+    private fun pointSeg(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
+        val dx = bx - ax
+        val dy = by - ay
+        val l = dx * dx + dy * dy
+        val t = if (l == 0f) 0f else (((px - ax) * dx + (py - ay) * dy) / l).coerceIn(0f, 1f)
+        return dist(px, py, ax + t * dx, ay + t * dy)
+    }
+
+    /** Distance between segments a-b and c-d (0 if they cross). */
+    private fun segSeg(ax: Float, ay: Float, bx: Float, by: Float, cx: Float, cy: Float, dx: Float, dy: Float): Float {
+        fun side(ox: Float, oy: Float, px: Float, py: Float, qx: Float, qy: Float) =
+            (px - ox) * (qy - oy) - (py - oy) * (qx - ox) > 0
+        if (side(ax, ay, bx, by, cx, cy) != side(ax, ay, bx, by, dx, dy) &&
+            side(cx, cy, dx, dy, ax, ay) != side(cx, cy, dx, dy, bx, by)
+        ) return 0f
+        return min(
+            min(pointSeg(ax, ay, cx, cy, dx, dy), pointSeg(bx, by, cx, cy, dx, dy)),
+            min(pointSeg(cx, cy, ax, ay, bx, by), pointSeg(dx, dy, ax, ay, bx, by)),
+        )
+    }
+
+    /** The drawings about to go, washed out with the paper's colour. */
+    private fun drawErase(canvas: Canvas, s: Erase) {
+        pageRect(s.page, r)
+        val b = doc!!.pageBounds[s.page]
+        erasePaint.color = if (dark) Color.argb(200, 0, 0, 0) else Color.argb(200, 255, 255, 255)
+        erasePaint.strokeWidth = 3f * max(scale, 1f)
+        for (a in s.cands) {
+            if (a.xref !in s.hit) continue
+            for (st in a.strokes) {
+                if (st.size < 2) continue
+                inkPath.rewind()
+                inkPath.moveTo(r.left + (st[0] - b.left) * scale, r.top + (st[1] - b.top) * scale)
+                if (st.size == 2) inkPath.rLineTo(0.01f, 0f)
+                var k = 2
+                while (k + 1 < st.size) {
+                    inkPath.lineTo(r.left + (st[k] - b.left) * scale, r.top + (st[k + 1] - b.top) * scale); k += 2
+                }
+                canvas.drawPath(inkPath, erasePaint)
             }
         }
     }
@@ -1308,6 +1421,7 @@ class PdfView(context: Context) : View(context) {
             val visible = g.page in visiblePages
             if (visible && g.page in incomplete) {
                 g.stroke?.let { drawStroke(canvas, it) }
+                g.erase?.let { drawErase(canvas, it) }
                 g.mark?.let { drawMark(canvas, it, g.style, g.rgb) }
                 g.comment?.let { drawCommentText(canvas, g.page, it.lines, it.marks, it.fs, it.color, it.box) }
                 false
@@ -1317,6 +1431,7 @@ class PdfView(context: Context) : View(context) {
         }
         if (ghosts.isNotEmpty()) postInvalidateOnAnimation()
         stroke?.let { drawStroke(canvas, it) }
+        erase?.let { drawErase(canvas, it) }
         mark?.let { drawMark(canvas, it, markStyle, markRgb) }
         drawTextSelection(canvas)
         drawCommentOverlays(canvas)
