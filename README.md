@@ -28,6 +28,8 @@ standard PDF annotations in the same format as the desktop app.
   **dark mode**, quick reference (F1).
 - Keyboard shortcuts as on the desktop when a keyboard is attached; a long press of the pen
   on empty space switches Comment / Mark (the desktop's right-click).
+- **Pen button** (S Pen and other pens with a side button): hold it while drawing to erase,
+  while marking to clear marks; a press beside the text switches Comment / Mark.
 - No network access, no analytics.
 
 ## Installing

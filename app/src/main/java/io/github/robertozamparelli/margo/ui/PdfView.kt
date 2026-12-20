@@ -730,7 +730,7 @@ class PdfView(context: Context) : View(context) {
     }
 
     /** A mark being dragged over the text: characters i..j. */
-    private class MarkDrag(val page: Int, val text: PageText, val i: Int, var j: Int, var rects: List<RectF>)
+    private class MarkDrag(val page: Int, val text: PageText, val i: Int, var j: Int, var rects: List<RectF>, val style: MarkStyle)
 
     /**
      * Something just added to the page, drawn on top until the page's new tiles are
@@ -821,12 +821,32 @@ class PdfView(context: Context) : View(context) {
         invalidate()
     }
 
+    /** Is the screen point on (or very near) a character? */
+    private fun onTextAt(x: Float, y: Float): Boolean {
+        val d = doc ?: return false
+        val i = pageAt((y + offY) / scale)
+        if (i >= d.pageCount) return false
+        val text = d.pageText(i) ?: return false
+        if (text.size == 0) return false
+        toPage(i, x, y, pt)
+        return text.onText(pt[0], pt[1], max(2f, 10f / scale))
+    }
+
+    /**
+     * The pen's side button (S Pen and similar) held as the stroke begins: in Draw the
+     * stroke erases, in Mark it clears marks (away from the text: back to Comment), in
+     * Comment it switches to Mark. Decided at the start of each stroke; presses
+     * while hovering are left to the system.
+     */
+    private var buttonStroke = false
+
     /** True if the event belongs to a long press (and must not reach the tool). */
     private fun longPressEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pressFired = false
                 removeCallbacks(longPress)
+                if (buttonStroke) return false
                 if (session != null || tool !in setOf(Tool.COMMENT, Tool.MARK, Tool.DRAW)) return false
                 val pg = pagePoint(e.x, e.y)
                 if (pg >= 0 && doc?.annotAt(pg, pp[0], pp[1], max(4f, 12f / scale)) != null) return false
@@ -861,10 +881,23 @@ class PdfView(context: Context) : View(context) {
             if (e.actionMasked == MotionEvent.ACTION_DOWN) listener?.onStatus("This document cannot be annotated.")
             return
         }
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            buttonStroke = e.buttonState and PEN_BUTTONS != 0
+            // the button in Comment, or in Mark away from the text: as the long press
+            // (desktop: right-click), Comment <-> Mark
+            if (buttonStroke && session == null && cdrag == null &&
+                (tool == Tool.COMMENT || (tool == Tool.MARK && !onTextAt(e.x, e.y)))
+            ) {
+                pressFired = true
+                performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                listener?.onPenLongPress()
+                return
+            }
+        }
         if (longPressEvent(e)) return
         when {
             session != null || cdrag != null || tool == Tool.COMMENT || tool == Tool.VIEW -> commentEvent(e)
-            tool == Tool.DRAW -> if (erasing) eraseEvent(e) else drawEvent(e)
+            tool == Tool.DRAW -> if (erasing || buttonStroke) eraseEvent(e) else drawEvent(e)
             tool == Tool.MARK -> markEvent(e)
         }
         invalidate()
@@ -1258,7 +1291,7 @@ class PdfView(context: Context) : View(context) {
                 }
                 listener?.onStatus(null)
                 val n = text.nearest(pt[0], pt[1])
-                mark = MarkDrag(i, text, n, n, text.lineRects(n, n))
+                mark = MarkDrag(i, text, n, n, text.lineRects(n, n), if (buttonStroke) MarkStyle.CLEAR else markStyle)
             }
             MotionEvent.ACTION_MOVE -> {
                 val m = mark ?: return
@@ -1272,12 +1305,12 @@ class PdfView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> {
                 val m = mark ?: return
                 mark = null
-                if (m.rects.isNotEmpty() && d.addMarkup(m.page, markStyle, m.rects, markRgb)) {
-                    if (markStyle == MarkStyle.CLEAR) {
+                if (m.rects.isNotEmpty() && d.addMarkup(m.page, m.style, m.rects, markRgb)) {
+                    if (m.style == MarkStyle.CLEAR) {
                         renderer?.pageChanged(m.page)
                         listener?.onEdited()
                     } else {
-                        committed(Ghost(m.page, null, m, markStyle, markRgb))
+                        committed(Ghost(m.page, null, m, m.style, markRgb))
                     }
                 }
             }
@@ -1432,7 +1465,7 @@ class PdfView(context: Context) : View(context) {
         if (ghosts.isNotEmpty()) postInvalidateOnAnimation()
         stroke?.let { drawStroke(canvas, it) }
         erase?.let { drawErase(canvas, it) }
-        mark?.let { drawMark(canvas, it, markStyle, markRgb) }
+        mark?.let { drawMark(canvas, it, it.style, markRgb) }
         drawTextSelection(canvas)
         drawCommentOverlays(canvas)
         if (tool != Tool.VIEW && penHover && !hoverX.isNaN()) {
@@ -2545,6 +2578,7 @@ class PdfView(context: Context) : View(context) {
 
     companion object {
         private const val LONG_PRESS_MS = 600L
+        private const val PEN_BUTTONS = MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY
         // How far the pen may wander during a long press. A held pen trembles by a millimetre
         // or so, more as it lands; 12 pixels (~1 mm on the MagicPad) was too strict.
         private const val LONG_PRESS_SLOP_DP = 10f

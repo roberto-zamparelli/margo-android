@@ -1398,6 +1398,9 @@ Pen and finger
   Pen: uses the active tool (tap the tool again to go back to View).
   Long press of the pen on empty space: Comment <-> Mark;
   in Draw, the next colour (from the eraser: back to the pen).
+  Pen with a side button (S Pen...): hold it while the tip touches:
+  Draw erases; Mark clears marks (beside the text: back to Comment);
+  Comment switches to Mark.
 
 Tools (keys with the keyboard attached)
   S Select   C Comment   D Draw   V / Esc View
