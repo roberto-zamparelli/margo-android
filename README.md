@@ -23,7 +23,8 @@ standard PDF annotations in the same format as the desktop app.
 - **Several documents** open at once (tap the title to switch, Ctrl+Tab, Ctrl+W), each
   reopening where you left it; **recent files** on the start screen and in the menu.
 - **Saving** into the same file, incrementally, also automatically when you leave the app
-  (local files and Google Drive); Save as; **undo**, also after saving.
+  (local files and Google Drive); Save as; **undo** and **redo** (the curved
+  arrows), also after saving.
 - **Find** (Ctrl+F), **Notes** (the list of comments, F9), **presentation** (F5),
   **dark mode**, quick reference (F1).
 - Keyboard shortcuts as on the desktop when a keyboard is attached; a long press of the pen
@@ -42,9 +43,10 @@ Requires Android 10 or later on a 64-bit ARM device.
 For the computer, download desktop Margo (Linux, macOS, Windows) from its
 [latest release](https://github.com/roberto-zamparelli/margo/releases/latest).
 
-Tested on a Honor MagicPad 2 with the Magic-Pencil 3. It should work on any Android 10+
-tablet with an active pen (S Pen, USI and similar); reports from other devices are welcome
-in the [Issues](https://github.com/roberto-zamparelli/margo-android/issues).
+Tested on a Honor MagicPad 2 with the Magic-Pencil 3 and on a Samsung Galaxy Tab S6 Lite
+with the S Pen. It should work on any Android 10+ tablet with an active pen (USI and
+similar); reports from other devices are welcome in the
+[Issues](https://github.com/roberto-zamparelli/margo-android/issues).
 
 ## Building
 

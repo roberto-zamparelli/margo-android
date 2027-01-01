@@ -98,19 +98,28 @@ class PdfDocument private constructor(
 
     private val undoSteps = ArrayList<Step>()
 
-    /** undoSteps.size when last saved; -1 once undo has gone below it (as on the desktop). */
+    /** The undone steps, turned round, for Redo; any new change empties it. */
+    private val redoSteps = ArrayList<Step>()
+
+    /** undoSteps.size when last saved; -1 once no undo or redo can lead back to that state. */
     private var savedSteps = 0
 
     /** Changes not yet written into the file. */
     val dirty: Boolean get() = synchronized(lock) { undoSteps.size != savedSteps }
 
     private fun push(page: Int, remove: List<Int> = emptyList(), restore: List<Snap> = emptyList()) {
+        clearRedo()
         undoSteps.add(Step(page, remove.toMutableList(), restore))
     }
 
-    /** An annotation re-created by undo has a new object number: steps must use it. */
+    private fun clearRedo() {
+        if (undoSteps.size < savedSteps) savedSteps = -1 // the saved state was among the undone steps
+        redoSteps.clear()
+    }
+
+    /** An annotation re-created by undo or redo has a new object number: steps must use it. */
     private fun remap(old: Int, new: Int) {
-        for (st in undoSteps) for (i in st.remove.indices) if (st.remove[i] == old) st.remove[i] = new
+        for (st in undoSteps + redoSteps) for (i in st.remove.indices) if (st.remove[i] == old) st.remove[i] = new
     }
 
     /** What is needed to re-create an annotation made by Margo; null for others' annotations. */
@@ -353,22 +362,45 @@ class PdfDocument private constructor(
         val pages = ArrayList<Int>()
         do {
             val st = undoSteps.removeAt(undoSteps.size - 1)
-            if (undoSteps.size < savedSteps) savedSteps = -1 // the file now differs from every undo state
-            val p = doc.loadPage(st.page) as PDFPage
-            try {
-                for (x in st.remove) removeAnnot(p, x)
-                restoreAll(p, st.page, st.restore)
-            } finally {
-                changed(st.page)
-                p.destroy()
-            }
+            redoSteps.add(apply(st))
             pages.add(st.page)
         } while (st.withPrev && undoSteps.isNotEmpty())
         pages
     }
 
+    /** Do again the last undone change; returns its pages, or null if there is none. */
+    fun redo(): List<Int>? = synchronized(lock) {
+        if (pdf == null || closed || openEdit >= 0 || redoSteps.isEmpty()) return null
+        val pages = ArrayList<Int>()
+        do {
+            val st = redoSteps.removeAt(redoSteps.size - 1)
+            undoSteps.add(apply(st))
+            pages.add(st.page)
+        } while (redoSteps.lastOrNull()?.withPrev == true) // the rest of a mark over several pages
+        pages
+    }
+
+    /** Carry out an undo or redo step; returns the step that reverses it. */
+    private fun apply(st: Step): Step {
+        val p = doc.loadPage(st.page) as PDFPage
+        try {
+            val snaps = ArrayList<Snap>()
+            for (x in st.remove) {
+                findAnnot(p, x)?.let { snapshot(it) }?.let { snaps.add(it) }
+                removeAnnot(p, x)
+            }
+            restoreAll(p, st.page, st.restore) // gives the snapshots their new object numbers
+            return Step(st.page, st.restore.map { it.xref }.toMutableList(), snaps, st.withPrev)
+        } finally {
+            changed(st.page)
+            p.destroy()
+        }
+    }
+
     // While a comment is being edited, Undo cancels the edit.
     fun canUndo(): Boolean = synchronized(lock) { !closed && (openEdit >= 0 || undoSteps.isNotEmpty()) }
+
+    fun canRedo(): Boolean = synchronized(lock) { !closed && openEdit < 0 && redoSteps.isNotEmpty() }
 
     // ---- annotations: list, hit test ---------------------------------------------------
 
@@ -674,7 +706,10 @@ class PdfDocument private constructor(
             val sn = snapshot(a)
             removeAnnot(p, xref)
             if (sn != null) push(page, restore = listOf(sn))
-            else savedSteps = -1 // cannot be undone; the file now differs
+            else {
+                clearRedo()
+                savedSteps = -1 // cannot be undone; the file now differs
+            }
         } finally {
             changed(page)
             p.destroy()

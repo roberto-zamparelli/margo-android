@@ -22,6 +22,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import io.github.robertozamparelli.margo.pdf.Style
@@ -81,7 +83,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -114,6 +115,7 @@ class MainActivity : ComponentActivity() {
     private var erasing by mutableStateOf(false) // Draw tool: the eraser instead of the pen
     private var status by mutableStateOf<String?>(null)
     private var canUndo by mutableStateOf(false)
+    private var canRedo by mutableStateOf(false)
     private var dirty by mutableStateOf(false)
     private var saving: kotlinx.coroutines.Job? = null
     private var offerSaveAs by mutableStateOf(false)
@@ -208,6 +210,7 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshEditState() {
         canUndo = pdf?.canUndo() == true
+        canRedo = pdf?.canRedo() == true
         dirty = pdf?.dirty == true
         refreshComments()
     }
@@ -502,6 +505,10 @@ class MainActivity : ComponentActivity() {
         pdfView.undo()
     }
 
+    private fun redo() {
+        pdfView.redo()
+    }
+
     /** Show as current the colour of the comment being typed or selected. */
     private fun syncCommentColor() {
         val c = pdfView.currentCommentColor()
@@ -564,7 +571,11 @@ class MainActivity : ComponentActivity() {
             return true
         }
         if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Z) {
-            undo()
+            if (event.isShiftPressed) redo() else undo()
+            return true
+        }
+        if (pdf != null && event.isCtrlPressed && keyCode == KeyEvent.KEYCODE_Y) {
+            redo()
             return true
         }
         // Debug builds: Ctrl+Shift+D writes a copy of the annotated PDF into the app's cache
@@ -1128,7 +1139,9 @@ class MainActivity : ComponentActivity() {
                 ) { toggleComments() }
                 ToolButton("Find", pad) { if (findOpen) closeFind() else openFind() }
                 ToolButton("Save", pad, enabled = dirty || typing) { save() }
-                ToolButton("Undo", pad, enabled = canUndo, bold = true) { undo() }
+                // curved arrows, to save width in portrait (Back and Forward are the straight ones)
+                ToolIcon(ImageVector.vectorResource(R.drawable.ic_undo), "Undo", iconWidth, canUndo) { undo() }
+                ToolIcon(ImageVector.vectorResource(R.drawable.ic_redo), "Redo", iconWidth, canRedo && !typing) { redo() }
                 ToolButton("${page + 1} / ${d.pageCount}", pad) { askPage = true }
                 ToolButton(if (compact) "Fit" else "Fit width", pad) { pdfView.fitWidth() }
             }
@@ -1142,7 +1155,7 @@ class MainActivity : ComponentActivity() {
     /** A toolbar icon button: like IconButton, but without its forced 48 dp touch area. */
     @Composable
     private fun ToolIcon(
-        icon: androidx.compose.ui.graphics.vector.ImageVector,
+        icon: ImageVector,
         description: String,
         width: androidx.compose.ui.unit.Dp,
         enabled: Boolean = true,
@@ -1170,7 +1183,6 @@ class MainActivity : ComponentActivity() {
         enabled: Boolean = true,
         container: Color? = null,
         content: Color? = null,
-        bold: Boolean = false,
         onClick: () -> Unit,
     ) {
         val fg = when {
@@ -1186,10 +1198,7 @@ class MainActivity : ComponentActivity() {
                 .padding(horizontal = pad),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                label, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1,
-                fontWeight = if (bold) FontWeight.ExtraBold else null,
-            )
+            Text(label, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1)
         }
     }
 
@@ -1431,7 +1440,8 @@ Documents
   Ctrl+O open    Ctrl+W close    Ctrl+Tab next open document
   Tap the title: the open documents.  Menu: Open recent.
   Ctrl+S save (also automatic when you leave Margo)
-  Ctrl+Shift+S save as     Ctrl+Z undo
+  Ctrl+Shift+S save as
+  Ctrl+Z undo    Ctrl+Shift+Z or Ctrl+Y redo (the curved arrows)
   Ctrl+F find (Enter / F3 next, Shift+Enter previous)
   F9 notes (list of comments)    Ctrl+G go to page
   F5 presentation: tap right / left or swipe; Esc or Back leaves

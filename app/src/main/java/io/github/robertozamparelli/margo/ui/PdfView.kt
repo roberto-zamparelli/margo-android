@@ -1336,7 +1336,19 @@ class PdfView(context: Context) : View(context) {
         }
         clearSelection()
         listener?.onStatus(null)
-        val pages = d.undo() ?: return
+        showChanged(d.undo() ?: return)
+    }
+
+    /** Do again the last undone change (not while a comment is being typed). */
+    fun redo() {
+        val d = doc ?: return
+        if (session != null) return
+        clearSelection()
+        listener?.onStatus(null)
+        showChanged(d.redo() ?: return)
+    }
+
+    private fun showChanged(pages: List<Int>) {
         for (pg in pages) renderer?.pageChanged(pg)
         ghosts.clear()
         listener?.onEdited()
