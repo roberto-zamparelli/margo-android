@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.robertozamparelli.margo"
         minSdk = 29
         targetSdk = 36
-        versionCode = 7 // raise by one at each release
-        versionName = "0.7"
+        versionCode = 8 // raise by one at each release
+        versionName = "0.8"
         ndk { abiFilters += "arm64-v8a" } // the MagicPad; keeps the APK small
     }
     // Release signing: the key comes from environment variables (GitHub Actions secrets,
